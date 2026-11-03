@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if [ '@PACKAGE@' = haproxy-guard ]; then
+        python3 /usr/lib/haproxy-guard/init-config.py
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        deb-systemd-invoke try-restart @PACKAGE@.service || true
+    fi
+    echo '@PACKAGE@: installed. Configure /etc, then systemctl enable --now @PACKAGE@.'
+fi
+exit 0

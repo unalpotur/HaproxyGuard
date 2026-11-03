@@ -10,7 +10,7 @@ const SEVERITY_COLOR: Record<string, string> = {
 
 export default function FindingsPanel({ result }: { result: AnalysisResult }) {
   if (result.findings.length === 0) {
-    return <p className="empty">No issues found 🎉</p>
+    return <p className="empty">No findings in this analysis.</p>
   }
   return (
     <div className="findings">
@@ -33,7 +33,7 @@ export default function FindingsPanel({ result }: { result: AnalysisResult }) {
             <code>{f.rule_id}</code>
           </div>
           <p>{f.detail}</p>
-          {f.suggestion && <p className="suggestion">💡 {f.suggestion}</p>}
+          {f.suggestion && <p className="suggestion">{f.suggestion}</p>}
           {f.section && (
             <small>
               section: {f.section}

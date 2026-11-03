@@ -1,8 +1,12 @@
 import importlib.util
 import os
 import subprocess
+import sys
+import json
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
+import pytest
 
 # The host agent is a standalone script under scripts/; import it by path.
 _AGENT = Path(__file__).resolve().parents[2] / "scripts" / "haproxy_guard_agent.py"
@@ -44,7 +48,7 @@ def test_decide_adopt_when_content_already_matches():
 
 
 def test_run_returns_code_and_output():
-    code, out = agent._run(["echo", "hello"])
+    code, out = agent._run([sys.executable, "-c", "print('hello')"])
     assert code == 0
     assert out == "hello"
 
@@ -161,3 +165,80 @@ def test_parse_cert_openssl_bad_date_is_safe():
     info = agent.parse_cert_openssl("CN = x", "CN = y", "not a date")
     assert info["days_remaining"] is None
     assert info["subject_cn"] == "x"
+
+
+def test_failed_systemd_reload_restores_config(tmp_path):
+    cfg = tmp_path / "haproxy.cfg"
+    cfg.write_text("old config")
+    with patch.object(agent, "_run", return_value=(1, "reload rejected")):
+        ok, message = agent._systemd_apply("new config", str(cfg), ["reload"])
+    assert not ok
+    assert "reload rejected" in message
+    assert cfg.read_text() == "old config"
+    assert Path(str(cfg) + ".guard.bak").read_text() == "old config"
+
+
+@pytest.mark.parametrize("mounted", [True, False])
+@pytest.mark.parametrize("reload_ok", [True, False])
+def test_docker_apply_updates_mount_or_copies_and_restores_on_failure(tmp_path, mounted, reload_ok):
+    cfg = tmp_path / "haproxy.cfg"
+    cfg.write_text("old config")
+    mounts = [{"Type": "bind", "Source": str(tmp_path),
+               "Destination": "/usr/local/etc/haproxy", "RW": False}] if mounted else []
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1] == "inspect":
+            return 0, json.dumps(mounts)
+        if cmd[1] == "kill":
+            assert cfg.read_text() == "new config"
+            return (0, "") if reload_ok else (1, "reload failed")
+        assert cmd[1] == "cp"
+        return 0, ""
+
+    with patch.object(agent, "_run", side_effect=run):
+        ok, _ = agent._docker_apply("new config", str(cfg))
+    assert ok == reload_ok
+    assert cfg.read_text() == ("new config" if reload_ok else "old config")
+    assert sum(cmd[1] == "cp" for cmd in calls) == (0 if mounted else (1 if reload_ok else 2))
+
+
+def test_docker_inspect_failure_does_not_touch_config(tmp_path):
+    cfg = tmp_path / "haproxy.cfg"
+    cfg.write_text("old config")
+    with patch.object(agent, "_run", return_value=(1, "unavailable")):
+        ok, _ = agent._docker_apply("new config", str(cfg))
+    assert not ok
+    assert cfg.read_text() == "old config"
+
+
+def test_action_result_survives_failed_heartbeat(tmp_path):
+    cfg = tmp_path / "haproxy.cfg"
+    cfg.write_text("config")
+    result = {"type": "restart", "ok": True, "output": "done"}
+    payloads = []
+
+    def heartbeat(url, node_id, token, payload):
+        payloads.append(payload.copy())
+        if len(payloads) == 1:
+            return {"action": {"type": "restart", "params": {}}}
+        if len(payloads) == 2:
+            raise urllib.error.URLError("temporary failure")
+        if len(payloads) == 3:
+            return {}
+        raise StopIteration
+
+    with patch.dict(os.environ, {"GUARD_URL": "http://guard", "NODE_ID": "test",
+                                "NODE_TOKEN": "test", "HAPROXY_CFG": str(cfg)}), \
+         patch.object(agent, "heartbeat", side_effect=heartbeat), \
+         patch.object(agent, "handle_action", return_value=result), \
+         patch.object(agent, "haproxy_version_fn", return_value=None), \
+         patch.object(agent, "collect_metrics", return_value={}), \
+         patch.object(agent, "_run", return_value=(0, "")), \
+         patch.object(agent.time, "sleep"):
+        with pytest.raises(StopIteration):
+            agent.main()
+    assert payloads[1]["last_action"] == result
+    assert payloads[2]["last_action"] == result
+    assert "last_action" not in payloads[3]

@@ -1,5 +1,8 @@
 # HAProxy Guard host agent
 
+Debian / Ubuntu için önerilen kurulum: [`haproxy-guard-agent` paketi](../packaging/debian/README.md).
+Aşağıdaki manuel kopyalama adımları eski kurulum yöntemi olarak korunmaktadır.
+
 Closes the deploy loop for a real HAProxy instance — running either as a
 **systemd service** or a **Docker container**. The agent heartbeats the Guard
 control plane. When a new desired config is published it validates it with

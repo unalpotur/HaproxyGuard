@@ -74,9 +74,9 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
   }, [])
 
   useEffect(() => {
-    void refresh()
+    const initial = setTimeout(() => void refresh(), 0)
     const t = setInterval(() => void refresh(), 5000)
-    return () => clearInterval(t)
+    return () => { clearTimeout(initial); clearInterval(t) }
   }, [refresh])
 
   const guard = async (fn: () => Promise<void>) => {
@@ -94,7 +94,10 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
   })
 
   const toggle = (id: string) => setSelected((s) => {
-    const next = new Set(s); next.has(id) ? next.delete(id) : next.add(id); return next
+    const next = new Set(s)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    return next
   })
 
   const deploy = () => guard(async () => {
@@ -106,7 +109,7 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
         'Uyarı — bu config şu harici dosyalara bağımlı ve elimizde yok:\n  ' +
         check.missing.join('\n  ') +
         "\n\nHedef node'larda bu dosyalar yoksa deploy 'haproxy -c' ile başarısız olur." +
-        "\nİpucu: önce kaynak node'da 'Fetch config' (📋) ile çekerseniz dosyalar da gelir." +
+        "\nİpucu: önce kaynak node'da 'Fetch config' ile çekerseniz dosyalar da gelir." +
         '\n\nYine de devam edilsin mi?')
       if (!ok) { setNotice('Deploy iptal edildi.'); return }
     }
@@ -176,6 +179,7 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
     const r = n?.last_action_result
     if (!r || r.type !== 'config-bundle') return
     if (((r._ts as number | undefined) ?? 0) <= fetching.since) return
+    const adopt = setTimeout(() => {
     if (r.ok && r.output && onConfigChange) {
       try {
         const bundle = JSON.parse(atob(r.output as string)) as
@@ -192,6 +196,8 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
       setError(`config-bundle failed on ${n!.name}: ${(r.error as string) ?? 'unknown error'}`)
     }
     setFetching(null)
+    }, 0)
+    return () => clearTimeout(adopt)
   }, [nodes, fetching, onConfigChange])
 
   return (
@@ -202,9 +208,9 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
       {overview && (
         <div className="cluster-overview">
           <span className="stat"><b>{overview.total}</b> nodes</span>
-          <span className="stat on"><b>{overview.online}</b> online</span>
-          <span className="stat off"><b>{overview.offline}</b> offline</span>
-          <span className="stat pend"><b>{overview.pending}</b> pending</span>
+          <span className="stat on" data-count={overview.online}><b>{overview.online}</b> online</span>
+          <span className="stat off" data-count={overview.offline}><b>{overview.offline}</b> offline</span>
+          <span className="stat pend" data-count={overview.pending}><b>{overview.pending}</b> pending</span>
           <span className="stat"><b>{overview.pending_deploys}</b> deploys in flight</span>
           {overview.distinct_config_hashes > 1 &&
             <span className="stat drift">⚠ config drift ({overview.distinct_config_hashes})</span>}
@@ -284,8 +290,8 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
                     <button className="ico stop" onClick={() => act(n.id, 'stop')} title="Stop HAProxy">■</button>
                     <button className="ico start" onClick={() => act(n.id, 'start')} title="Start HAProxy">▶</button>
                   </span>
-                  <button className={`ico${certFor === n.id ? ' on' : ''}`} onClick={() => openCerts(n)} title="Sertifikalar (süre + Let's Encrypt)">🔐</button>
-                  <button className="ico fetch" onClick={() => fetchConfig(n)} title="Fetch HAProxy config into the editor">📋</button>
+                  <button className={`ico${certFor === n.id ? ' on' : ''}`} onClick={() => openCerts(n)} title="Sertifikalar (süre + Let's Encrypt)">TLS</button>
+                  <button className="ico fetch" onClick={() => fetchConfig(n)} title="Fetch HAProxy config into the editor">Config</button>
                   {import.meta.env.DEV && tokens[n.id] &&
                     <button className="ico" onClick={() => checkIn(n.id)} title="DEV ONLY: simulate an agent heartbeat with fake version info">sim</button>}
                   <button className="ico" onClick={() => guard(() => clusterRollback(n.id).then(() => undefined))} title="Roll back to the previous config">↶</button>
@@ -328,7 +334,7 @@ function CertView(p: CertViewProps) {
 
   return (
     <div className="cert-view">
-      <h4>🔐 {p.node.name} — sertifikalar</h4>
+      <h4>{p.node.name} — sertifikalar</h4>
       {issueResult && (
         <p className={issueResult.ok ? 'notice' : 'error'}>
           cert-issue {issueResult.ok ? '✓' : '✗'}: {String(issueResult.output ?? issueResult.error ?? '')}

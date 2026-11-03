@@ -22,7 +22,10 @@ export default function VersionsPanel({ config, onRestore }: Props) {
     catch (e) { setError(e instanceof Error ? e.message : String(e)) }
   }, [])
 
-  useEffect(() => { void refresh() }, [refresh])
+  useEffect(() => {
+    const initial = setTimeout(() => void refresh(), 0)
+    return () => clearTimeout(initial)
+  }, [refresh])
 
   const guard = async (fn: () => Promise<void>) => {
     try { await fn() } catch (e) { setError(e instanceof Error ? e.message : String(e)) }

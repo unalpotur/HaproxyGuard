@@ -6,7 +6,12 @@ persisted to the database.
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import smtplib
+import ssl
+from email.message import EmailMessage
 import urllib.error
 import urllib.request
 import uuid
@@ -21,6 +26,52 @@ from .models import (
 )
 
 _TIMEOUT = 5.0
+
+
+def smtp_configured() -> bool:
+    return bool(os.environ.get("HG_SMTP_HOST") and os.environ.get("HG_SMTP_FROM"))
+
+
+def _send_email(channel: AlertChannel, alerts: list[Alert]) -> ChannelSendResult:
+    if not smtp_configured():
+        return ChannelSendResult(channel_id=channel.id, name=channel.name, ok=False,
+                                 sent=0, message="SMTP is not configured")
+    mode = os.environ.get("HG_SMTP_TLS", "starttls").lower()
+    if mode not in ("starttls", "ssl", "plain"):
+        raise ValueError("HG_SMTP_TLS must be starttls, ssl or explicitly plain")
+    host = os.environ["HG_SMTP_HOST"]
+    sender = os.environ["HG_SMTP_FROM"]
+    # Validate envelope and headers even for older channels loaded from the DB.
+    ChannelInput(name="SMTP sender", type="email", url=sender)
+    recipients = ChannelInput(name=channel.name, type="email", url=channel.url).url.split(", ")
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = ", ".join(recipients)
+    message["Subject"] = f"HAProxy Guard — {len(alerts)} alert(s)"
+    message.set_content("\n\n".join(f"[{a.severity.upper()}] {a.title}\n{a.detail}" for a in alerts))
+    port = int(os.environ.get("HG_SMTP_PORT") or ("465" if mode == "ssl" else "587"))
+    timeout = max(1, min(60, float(os.environ.get("HG_SMTP_TIMEOUT", "10"))))
+    if mode == "ssl":
+        client = smtplib.SMTP_SSL(host, port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        client = smtplib.SMTP(host, port, timeout=timeout)
+    with client:
+        client.ehlo()
+        if mode == "starttls":
+            client.starttls(context=ssl.create_default_context())
+            client.ehlo()
+        username = os.environ.get("HG_SMTP_USERNAME")
+        if username:
+            client.login(username, os.environ.get("HG_SMTP_PASSWORD", ""))
+        refused = client.send_message(message, from_addr=sender, to_addrs=recipients)
+        if refused:
+            # Partial acceptance cannot be retried without duplicating mail to
+            # accepted recipients. Surface it as a terminal configuration issue.
+            return ChannelSendResult(channel_id=channel.id, name=channel.name,
+                                     ok=False, sent=len(recipients) - len(refused),
+                                     message="SMTP partially accepted recipients; check delivery settings")
+    return ChannelSendResult(channel_id=channel.id, name=channel.name, ok=True,
+                             sent=len(alerts), message="SMTP accepted message")
 
 
 def _eligible(alerts: list[Alert], min_severity: str) -> list[Alert]:
@@ -40,22 +91,27 @@ def build_payload(channel: AlertChannel, alerts: list[Alert]) -> dict:
     }
 
 
-def send(channel: AlertChannel, alerts: list[Alert]) -> ChannelSendResult:
-    eligible = _eligible(alerts, channel.min_severity)
+def send(channel: AlertChannel, alerts: list[Alert], *, force: bool = False) -> ChannelSendResult:
+    eligible = alerts if force else _eligible(alerts, channel.min_severity)
     if not eligible:
         return ChannelSendResult(channel_id=channel.id, name=channel.name,
                                  ok=True, sent=0, message="no alerts at/above min_severity")
-    data = json.dumps(build_payload(channel, eligible)).encode()
-    req = urllib.request.Request(
-        channel.url, data=data, headers={"Content-Type": "application/json"})
     try:
+        ChannelInput(name=channel.name, type=channel.type, url=channel.url,
+                     min_severity=channel.min_severity)
+        if channel.type == "email":
+            return _send_email(channel, eligible)
+        data = json.dumps(build_payload(channel, eligible)).encode()
+        req = urllib.request.Request(
+            channel.url, data=data, headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
             return ChannelSendResult(channel_id=channel.id, name=channel.name,
                                      ok=200 <= resp.status < 300, sent=len(eligible),
                                      message=f"HTTP {resp.status}")
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, OSError, ValueError, smtplib.SMTPException) as exc:
         return ChannelSendResult(channel_id=channel.id, name=channel.name,
-                                 ok=False, sent=0, message=str(exc))
+                                 ok=False, sent=0,
+                                 message=(f"{type(exc).__name__}: SMTP delivery failed" if channel.type == "email" else str(exc)))
 
 
 def _row_to_channel(row: AlertChannelRow) -> AlertChannel:
@@ -96,4 +152,4 @@ class ChannelRegistry:
 
     async def dispatch(self, alerts: list[Alert]) -> list[ChannelSendResult]:
         channels = await self.list()
-        return [send(ch, alerts) for ch in channels]
+        return list(await asyncio.gather(*(asyncio.to_thread(send, ch, alerts) for ch in channels)))

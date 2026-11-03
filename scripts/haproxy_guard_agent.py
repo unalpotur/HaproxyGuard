@@ -47,8 +47,14 @@ import base64
 import hashlib
 import json
 import os
+import queue
 import re
 import shlex
+import signal
+import ssl
+import stat
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import shutil
 import socket
@@ -59,9 +65,10 @@ import time
 import urllib.error
 import urllib.request
 
-AGENT_VERSION = os.environ.get("AGENT_VERSION", "2.4.0")
+AGENT_VERSION = os.environ.get("AGENT_VERSION", "2.5.0")
 _VERSION_RE = re.compile(r"HAProxy version (\S+)")
-_STATE_FILE = os.path.join(os.path.expanduser("~"), ".haproxy-guard-agent", "state.json")
+_STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(
+    os.path.expanduser("~"), ".haproxy-guard-agent", "state.json")
 
 
 # ── helpers (mode-agnostic) ──────────────────────────────────────────────
@@ -274,7 +281,8 @@ def _load_state() -> dict | None:
 
 def _save_state(state: dict) -> None:
     os.makedirs(os.path.dirname(_STATE_FILE), exist_ok=True)
-    with open(_STATE_FILE, "w") as f:
+    fd = os.open(_STATE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
         json.dump(state, f)
 
 
@@ -327,16 +335,27 @@ def _systemd_validate(content: str) -> tuple[bool, str]:
 
 
 def _systemd_apply(content: str, cfg_path: str, reload_cmd: list[str]) -> tuple[bool, str]:
+    existed = os.path.exists(cfg_path)
+    written = False
     try:
-        if os.path.exists(cfg_path):
+        if existed:
             shutil.copy2(cfg_path, cfg_path + ".guard.bak")
+        written = True
         with open(cfg_path, "w") as f:
             f.write(content)
         code, out = _run(reload_cmd, timeout=30)
         if code != 0:
-            return False, f"reload failed: {out}"
+            raise OSError(f"reload failed: {out}")
         return True, "applied and reloaded"
     except (OSError, subprocess.SubprocessError) as exc:
+        if written:
+            try:
+                if existed:
+                    shutil.copy2(cfg_path + ".guard.bak", cfg_path)
+                else:
+                    os.unlink(cfg_path)
+            except OSError as restore_exc:
+                return False, f"{exc}; restoring previous config failed: {restore_exc}"
         return False, str(exc)
 
 
@@ -386,24 +405,57 @@ def _docker_apply(content: str, cfg_path: str, _reload_cmd_unused=None) -> tuple
     container_cfg = os.environ.get("CONTAINER_CFG_PATH",
                                    "/usr/local/etc/haproxy/haproxy.cfg")
 
+    # A bind-mounted config is updated through its host path. docker cp to a
+    # read-only mount fails; copying over a single-file mount can also fail.
+    code, out = _run(["docker", "inspect", "--format", "{{json .Mounts}}", container_name])
+    if code != 0:
+        return False, f"cannot inspect container mounts: {out}"
     try:
-        if os.path.exists(cfg_path):
+        mounts = json.loads(out)
+        bound = any(
+            m.get("Type") == "bind" and (
+                (m["Destination"] == container_cfg and os.path.realpath(m["Source"]) == os.path.realpath(cfg_path))
+                or (container_cfg.startswith(m["Destination"].rstrip("/") + "/")
+                    and os.path.realpath(os.path.join(m["Source"], container_cfg[len(m["Destination"].rstrip("/")) + 1:])) == os.path.realpath(cfg_path))
+            ) for m in mounts)
+    except (ValueError, KeyError, TypeError) as exc:
+        return False, f"invalid container mount information: {exc}"
+
+    existed = os.path.exists(cfg_path)
+    written = False
+    try:
+        if existed:
             shutil.copy2(cfg_path, cfg_path + ".guard.bak")
 
+        written = True
         with open(cfg_path, "w") as f:
             f.write(content)
 
-        code, out = _run(["docker", "cp", cfg_path,
-                          f"{container_name}:{container_cfg}"])
-        if code != 0:
-            return False, f"docker cp into container failed: {out}"
+        if not bound:
+            code, out = _run(["docker", "cp", cfg_path,
+                              f"{container_name}:{container_cfg}"])
+            if code != 0:
+                raise OSError(f"docker cp into container failed: {out}")
 
         code, out = _run(["docker", "kill", "-s", "HUP", container_name],
                          timeout=30)
         if code != 0:
-            return False, f"reload failed: {out}"
+            raise OSError(f"reload failed: {out}")
         return True, "applied and reloaded (docker)"
     except (OSError, subprocess.SubprocessError) as exc:
+        if written:
+            try:
+                if existed:
+                    shutil.copy2(cfg_path + ".guard.bak", cfg_path)
+                    if not bound:
+                        rc, detail = _run(["docker", "cp", cfg_path,
+                                           f"{container_name}:{container_cfg}"])
+                        if rc != 0:
+                            return False, f"{exc}; restoring container config failed: {detail}"
+                else:
+                    os.unlink(cfg_path)
+            except OSError as restore_exc:
+                return False, f"{exc}; restoring previous config failed: {restore_exc}"
         return False, str(exc)
 
 
@@ -511,11 +563,13 @@ def parse_cert_openssl(subject: str, issuer: str, not_after: str,
     now = now or datetime.now(timezone.utc)
     days = None
     iso = not_after
+    precise = None
     try:
         na = datetime.strptime(" ".join(not_after.split()),
                                "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
         days = (na - now).days
         iso = na.date().isoformat()
+        precise = na.isoformat()
     except ValueError:
         pass
     san_list = re.findall(r"DNS:([^,\s]+)", sans)
@@ -523,6 +577,7 @@ def parse_cert_openssl(subject: str, issuer: str, not_after: str,
         "subject_cn": _cn_from(subject),
         "issuer_cn": _cn_from(issuer),
         "not_after": iso,
+        "not_after_full": precise,
         "days_remaining": days,
         "sans": san_list,
     }
@@ -558,6 +613,8 @@ def _action_cert_list() -> tuple[bool, str]:
         for ref in _extract_file_refs(cfg):
             if os.path.isdir(ref):
                 for f in os.listdir(ref):
+                    if not _inventory_candidate(f):
+                        continue
                     candidates.add(os.path.join(ref, f))
             elif os.path.isfile(ref):
                 candidates.add(ref)
@@ -567,6 +624,8 @@ def _action_cert_list() -> tuple[bool, str]:
     cert_dir = os.environ.get("CERT_DIR", "/etc/haproxy/certs")
     if os.path.isdir(cert_dir):
         for name in os.listdir(cert_dir):
+            if not _inventory_candidate(name):
+                continue
             fp = os.path.join(cert_dir, name)
             if os.path.isfile(fp):
                 candidates.add(fp)
@@ -578,10 +637,230 @@ def _action_cert_list() -> tuple[bool, str]:
     return True, json.dumps(result)
 
 
+def _inventory_candidate(name: str) -> bool:
+    return not name.startswith(".") and not name.endswith(
+        (".key", ".bak", ".guard.bak", ".issuer", ".ocsp", ".sctl"))
+
+
 _DOMAIN_RE = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9.*-]{0,253}$")
+_LINEAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,200}$")
+_CERT_OPERATION_LOCK = threading.Lock()
+
+
+def _certbot_binary() -> str | None:
+    return (os.environ.get("CERTBOT_BIN") or shutil.which("certbot")
+            or next((p for p in ("/snap/bin/certbot", "/usr/bin/certbot",
+                                  "/usr/local/bin/certbot") if os.path.exists(p)), None))
+
+
+@contextmanager
+def _certificate_operation():
+    """Do not overlap Guard config/certificate writes, even across processes.
+
+    Certbot also owns its usual locks. They prevent racing a distribution's
+    existing Certbot timer; a busy Certbot command is reported and retried later.
+    """
+    thread_acquired = _CERT_OPERATION_LOCK.acquire(blocking=False)
+    acquired = thread_acquired
+    fd = None
+    try:
+        if acquired:
+            directory = os.path.dirname(_STATE_FILE) or "."
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            fd = os.open(os.path.join(directory, "certificate-operation.lock"),
+                         os.O_CREAT | os.O_RDWR, 0o600)
+            if os.name == "posix":
+                import fcntl
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    acquired = False
+            # The supported production target is Linux. The threading lock also
+            # allows deterministic Windows development tests without fcntl.
+        yield acquired
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if thread_acquired:
+            _CERT_OPERATION_LOCK.release()
+
+
+def _reload_certificates() -> tuple[bool, str]:
+    if _MODE == "docker":
+        return run_action_fn(["docker", "kill", "-s", "HUP", _CONTAINER or "haproxy"])
+    return run_action_fn(shlex.split(os.environ.get("RELOAD_CMD", "systemctl reload haproxy")))
+
+
+def _pem_leaf_fingerprint(pem: str) -> str:
+    match = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem, re.S)
+    if not match:
+        raise ValueError("PEM has no certificate")
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(match.group())).hexdigest()
+
+
+def _resolve_verify_addresses(host: str, port: int) -> list[tuple]:
+    """Bound DNS separately: socket connect timeouts do not bound getaddrinfo.
+
+    A stuck system resolver may leave one daemon lookup thread, but it cannot
+    keep a certificate transaction open or prevent its rollback/shutdown.
+    """
+    result = queue.Queue(maxsize=1)
+
+    def lookup():
+        try:
+            result.put(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except Exception as exc:
+            result.put(exc)
+
+    threading.Thread(target=lookup, name="certificate-dns", daemon=True).start()
+    try:
+        addresses = result.get(timeout=5)
+    except queue.Empty as exc:
+        raise OSError("TLS verification DNS lookup timed out") from exc
+    if isinstance(addresses, Exception):
+        raise OSError("TLS verification DNS lookup failed: " + str(addresses))
+    if not addresses:
+        raise OSError("TLS verification endpoint has no addresses")
+    return addresses[:3]
+
+
+def _verify_served_certificate(mapping: dict, pem: str) -> tuple[bool, str]:
+    """Verify the exact served leaf and normal TLS identity at a configured endpoint."""
+    host = mapping.get("verify_host")
+    if not host:
+        return True, "not_configured"
+    try:
+        expected = _pem_leaf_fingerprint(pem)
+        context = ssl.create_default_context()
+        server_name = mapping.get("server_name") or host
+        addresses = _resolve_verify_addresses(host, int(mapping.get("verify_port", 443)))
+        last_error = "certificate not yet served"
+        for attempt in range(3):
+            try:
+                family, sock_type, protocol, _, address = addresses[attempt % len(addresses)]
+                with socket.socket(family, sock_type, protocol) as raw:
+                    raw.settimeout(5)
+                    raw.connect(address)
+                    with context.wrap_socket(raw, server_hostname=server_name) as tls:
+                        actual = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+                if actual == expected:
+                    return True, "verified"
+                last_error = "endpoint still serves a different certificate"
+            except (OSError, ValueError, ssl.SSLError) as exc:
+                last_error = str(exc)
+            if attempt < 2:
+                time.sleep(1)
+        return False, last_error
+    except (OSError, ValueError, ssl.SSLError) as exc:
+        return False, str(exc)
+
+
+def _docker_certificate_visible(target: str) -> bool:
+    code, out = _run(["docker", "inspect", "--format", "{{json .Mounts}}", _CONTAINER or "haproxy"])
+    if code != 0:
+        return False
+    try:
+        for mount in json.loads(out):
+            if mount.get("Type") != "bind":
+                continue
+            source = os.path.realpath(mount["Source"])
+            real_target = os.path.realpath(target)
+            if real_target == source or real_target.startswith(source.rstrip(os.sep) + os.sep):
+                return True
+    except (ValueError, TypeError, KeyError):
+        pass
+    return False
+
+
+def _deploy_certificate_pem(target: str, pem: str, mapping: dict | None = None) -> tuple[bool, str, str]:
+    """Called under _certificate_operation; restore PEM and runtime on any failure.
+
+    In-place writes preserve bind-mounted file identities. Existing certificate
+    permissions are kept, while a new PEM always starts root-readable only.
+    """
+    mapping = mapping or {}
+    if not _is_allowed(target) or not _is_allowed(os.path.realpath(target)):
+        return False, "refusing certificate path outside allowed roots", "not_configured"
+    if os.path.islink(target):
+        return False, "refusing to replace a symlink certificate target", "not_configured"
+    if _MODE == "docker" and not _docker_certificate_visible(target):
+        return False, "certificate target is not bind-mounted into the HAProxy container", "not_configured"
+
+    existed = os.path.exists(target)
+    previous = None
+    previous_mode = 0o600
+    written = False
+    verification = "not_configured"
+    try:
+        if existed:
+            with open(target, "rb") as stream:
+                previous = stream.read()
+            previous_mode = stat.S_IMODE(os.stat(target).st_mode)
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        # Check the chain's leaf and private key before changing the live file.
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as temp:
+            temp.write(pem)
+            candidate = temp.name
+        try:
+            cert_rc, cert_pub = _run(["openssl", "x509", "-in", candidate, "-pubkey", "-noout"])
+            key_rc, key_pub = _run(["openssl", "pkey", "-in", candidate, "-pubout", "-passin", "pass:"])
+            expiry_rc, _ = _run(["openssl", "x509", "-in", candidate, "-noout", "-checkend", "0"])
+            if cert_rc or key_rc or expiry_rc or cert_pub.strip() != key_pub.strip():
+                raise ValueError("invalid, expired or mismatched certificate/private key")
+        finally:
+            os.unlink(candidate)
+        if existed:
+            shutil.copy2(target, target + ".guard.bak")
+        safe_mode = (previous_mode & 0o660) if existed else 0o600
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT, 0o600)
+        written = True
+        with os.fdopen(fd, "w") as stream:
+            os.chmod(target, safe_mode)
+            stream.truncate(0)
+            stream.write(pem)
+        cfg_path = os.environ.get("HAPROXY_CFG", "/etc/haproxy/haproxy.cfg")
+        with open(cfg_path) as stream:
+            cfg = stream.read()
+        valid, message = validate_fn(cfg)
+        if not valid:
+            raise ValueError("HAProxy validation failed: " + message)
+        ok, message = _reload_certificates()
+        if not ok:
+            raise ValueError("HAProxy reload failed: " + message)
+        verified, detail = _verify_served_certificate(mapping, pem)
+        if not verified:
+            verification = "failed"
+            raise ValueError("served certificate verification failed: " + detail)
+        verification = detail
+        return True, "PEM deployed; HAProxy validated and reloaded", verification
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        failures = [str(exc)]
+        if written:
+            try:
+                if existed:
+                    with open(target, "wb") as stream:
+                        stream.write(previous)
+                    os.chmod(target, previous_mode)
+                else:
+                    os.unlink(target)
+                # Reload may partially succeed despite a failing command. Reapply
+                # the old material instead of only repairing the disk copy.
+                ok, detail = _reload_certificates()
+                if not ok:
+                    failures.append("rollback reload failed: " + detail)
+            except OSError as restore_exc:
+                failures.append("PEM rollback failed: " + str(restore_exc))
+        return False, "; ".join(failures), verification
 
 
 def _action_cert_issue(params: dict) -> tuple[bool, str]:
+    with _certificate_operation() as acquired:
+        if not acquired:
+            return False, "another Guard config/certificate operation is in progress"
+        return _issue_certificate_locked(params)
+
+
+def _issue_certificate_locked(params: dict) -> tuple[bool, str]:
     """Obtain/renew a Let's Encrypt cert with certbot, assemble the HAProxy
     .pem (cert+key) and reload. dry_run (default True) exercises the ACME flow
     without issuing — flip it off to really obtain the certificate.
@@ -593,9 +872,7 @@ def _action_cert_issue(params: dict) -> tuple[bool, str]:
     flow with CERTBOT_EXTRA.
     """
     # systemd's PATH often omits /snap/bin, so look there explicitly too.
-    certbot = (os.environ.get("CERTBOT_BIN") or shutil.which("certbot")
-               or next((p for p in ("/snap/bin/certbot", "/usr/bin/certbot",
-                                     "/usr/local/bin/certbot") if os.path.exists(p)), None))
+    certbot = _certbot_binary()
     if not certbot:
         return False, "certbot not found (set CERTBOT_BIN or install certbot)"
     raw = params.get("domains") or ""
@@ -606,7 +883,9 @@ def _action_cert_issue(params: dict) -> tuple[bool, str]:
     email = str(params.get("email", "")).strip()
     if "@" not in email:
         return False, "a valid email is required for Let's Encrypt"
-    dry_run = bool(params.get("dry_run", True))
+    dry_run = params.get("dry_run", True)
+    if not isinstance(dry_run, bool) or not isinstance(params.get("force", False), bool):
+        return False, "dry_run and force must be JSON booleans"
 
     webroot = params.get("webroot") or os.environ.get("CERTBOT_WEBROOT")
     if webroot:
@@ -637,7 +916,7 @@ def _action_cert_issue(params: dict) -> tuple[bool, str]:
         return True, "dry-run succeeded (no cert issued):\n" + out[-800:]
 
     # assemble the HAProxy pem (cert chain + private key)
-    live = f"/etc/letsencrypt/live/{primary}"
+    live = os.path.join(os.environ.get("CERTBOT_LIVE_DIR", "/etc/letsencrypt/live"), primary)
     try:
         chain = open(f"{live}/fullchain.pem").read()
         key = open(f"{live}/privkey.pem").read()
@@ -645,26 +924,9 @@ def _action_cert_issue(params: dict) -> tuple[bool, str]:
         return False, f"certbot succeeded but reading {live} failed: {e}"
     target = params.get("pem_path") or os.path.join(
         os.environ.get("CERT_DIR", "/etc/haproxy/certs"), f"{primary}.pem")
-    if not _is_allowed(target):
-        return False, f"refusing to write outside allowed roots: {target}"
-    try:
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        if os.path.exists(target):
-            shutil.copy2(target, target + ".guard.bak")
-        with open(target, "w") as f:
-            f.write(chain.rstrip("\n") + "\n" + key)
-        os.chmod(target, 0o600)
-    except OSError as e:
-        return False, f"failed to write {target}: {e}"
-
-    # reload so HAProxy serves the new cert
-    if _MODE == "docker":
-        rok, rmsg = run_action_fn(["docker", "kill", "-s", "HUP", _CONTAINER or "haproxy"])
-    else:
-        rok, rmsg = run_action_fn(
-            shlex.split(os.environ.get("RELOAD_CMD", "systemctl reload haproxy")))
-    status = "reloaded" if rok else f"WROTE cert but reload failed: {rmsg}"
-    return rok, f"issued cert for {', '.join(domains)} → {target}; {status}"
+    ok, message, verification = _deploy_certificate_pem(
+        target, chain.rstrip("\n") + "\n" + key, params)
+    return ok, f"issued cert for {', '.join(domains)} → {target}; {message}; verification={verification}"
 
 
 def _action_cert_upload(params: dict) -> tuple[bool, str]:
@@ -705,6 +967,267 @@ def _action_cert_delete(params: dict) -> tuple[bool, str]:
         return False, str(e)
 
 
+def _certificate_renewal_mappings() -> list[dict]:
+    path = os.environ.get("CERT_RENEW_CONFIG", "/etc/haproxy-guard/renewals.json")
+    with open(path, encoding="utf-8") as stream:
+        document = json.load(stream)
+    mappings = document.get("certificates") if isinstance(document, dict) else None
+    if not isinstance(mappings, list) or not mappings:
+        raise ValueError("renewals.json requires a non-empty certificates array")
+    if len(mappings) > 100:
+        raise ValueError("at most 100 explicit certificate mappings are supported")
+    lineages, targets = set(), set()
+    result = []
+    for value in mappings:
+        if not isinstance(value, dict):
+            raise ValueError("each renewal mapping must be an object")
+        lineage, target = value.get("lineage"), value.get("pem_path")
+        if not isinstance(lineage, str) or not _LINEAGE_RE.fullmatch(lineage) or lineage in (".", ".."):
+            raise ValueError("invalid Certbot lineage name")
+        if not isinstance(target, str) or not _is_allowed(target) or not _is_allowed(os.path.realpath(target)):
+            raise ValueError("pem_path must be an absolute file under the allowed certificate roots")
+        if os.path.islink(target):
+            raise ValueError("pem_path must not be a symlink")
+        real_target = os.path.realpath(target)
+        if lineage in lineages or real_target in targets:
+            raise ValueError("duplicate lineage or PEM target in renewal mappings")
+        lineages.add(lineage); targets.add(real_target)
+        item = {"lineage": lineage, "pem_path": target}
+        host = value.get("verify_host")
+        if host is not None:
+            if not isinstance(host, str) or not host or len(host) > 253 or any(c.isspace() for c in host):
+                raise ValueError("verify_host must be a hostname or IP address")
+            port = value.get("verify_port", 443)
+            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                raise ValueError("verify_port must be an integer from 1 to 65535")
+            name = value.get("server_name") or host
+            if not isinstance(name, str) or any(c.isspace() for c in name):
+                raise ValueError("server_name must be a TLS server name")
+            item.update(verify_host=host, verify_port=port, server_name=name)
+        elif value.get("server_name") is not None or value.get("verify_port") is not None:
+            raise ValueError("verify_port/server_name require verify_host")
+        result.append(item)
+    return result
+
+
+def _certificate_inventory(stop_event: threading.Event | None = None) -> tuple[list[dict], str | None]:
+    """Only public x509 metadata is returned; key bytes never enter heartbeats."""
+    cfg_path = os.environ.get("HAPROXY_CFG", "/etc/haproxy/haproxy.cfg")
+    try:
+        with open(cfg_path) as stream:
+            content = stream.read()
+        if not shutil.which("openssl"):
+            return [], "openssl is unavailable; certificate inventory cannot be inspected"
+        candidates = set()
+        # Only certificate directives, not maps/error files/private-key-only paths.
+        for match in re.finditer(r"\bcrt(?:-list)?\s+(/\S+)", content):
+            path = match.group(1)
+            if "crt-list" in match.group(0):
+                try:
+                    with open(path) as stream:
+                        for line in stream:
+                            clean = line.strip().split("#", 1)[0]
+                            if clean:
+                                candidates.add(clean.split()[0])
+                except OSError as exc:
+                    return [], "cannot read crt-list: " + str(exc)
+            elif os.path.isdir(path):
+                candidates.update(os.path.join(path, name) for name in os.listdir(path) if _inventory_candidate(name))
+            else:
+                candidates.add(path)
+        cert_dir = os.environ.get("CERT_DIR", "/etc/haproxy/certs")
+        if os.path.isdir(cert_dir):
+            candidates.update(os.path.join(cert_dir, name) for name in os.listdir(cert_dir)
+                              if _inventory_candidate(name) and name.endswith((".pem", ".crt", ".cer", ".pem.rsa", ".pem.ecdsa", ".pem.dsa")))
+        if len(candidates) > 200:
+            return [], "certificate inventory exceeds the 200-file safety limit"
+        now = datetime.now(timezone.utc)
+        result, errors = [], []
+        for path in sorted(candidates):
+            if stop_event is not None and stop_event.is_set():
+                return result, "certificate inventory cancelled during shutdown"
+            info = _inspect_cert(path, now)
+            if info is None or not isinstance(info.get("days_remaining"), int):
+                errors.append(path)
+            else:
+                public = {key: info.get(key) for key in
+                          ("path", "subject_cn", "issuer_cn", "not_after", "days_remaining", "sans")}
+                # The legacy cert-list date remains compact for display, while
+                # monitoring uses the exact expiry instant instead of midnight.
+                public["not_after"] = info.get("not_after_full") or info.get("not_after")
+                result.append(public)
+        return result, ("unreadable certificate files: " + ", ".join(errors[:5])) if errors else None
+    except (OSError, ValueError) as exc:
+        return [], str(exc)
+
+
+class CertificateLifecycle:
+    """Bounded background work: never run Certbot/openssl inside a heartbeat.
+
+    The renewal schedule is opt-in and independent of an open browser. The
+    worker shares the config-operation lock with deploys and manual cert actions.
+    """
+    def __init__(self):
+        self._stop = threading.Event()
+        self._guard = threading.Lock()
+        self._thread = None
+        self._certificates: list[dict] = []
+        self._inventory_at = None
+        self._inventory_error = None
+        self._summary = {"enabled": self.enabled(), "running": False,
+                         "last_checked": None, "last_success": None, "last_error": None,
+                         "results": []}
+        self._summary_file = os.path.join(os.path.dirname(_STATE_FILE) or ".", "certificate-renewal.json")
+        try:
+            with open(self._summary_file) as stream:
+                previous = json.load(stream)
+            if isinstance(previous, dict):
+                for key in ("last_checked", "last_success", "last_error", "results"):
+                    if key in previous:
+                        self._summary[key] = previous[key]
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def enabled() -> bool:
+        return os.environ.get("CERT_AUTO_RENEW", "0").lower() in ("1", "true", "yes")
+
+    def snapshot(self) -> dict:
+        with self._guard:
+            return {"certificates": [dict(item) for item in self._certificates],
+                    "certificate_inventory_at": self._inventory_at,
+                    "certificate_inventory_error": self._inventory_error,
+                    "certificate_renewal": json.loads(json.dumps(self._summary))}
+
+    def refresh_inventory(self):
+        try:
+            inventory, error = _certificate_inventory(self._stop)
+        except Exception as exc:
+            inventory, error = [], str(exc)
+        with self._guard:
+            # Keep last good data on a read failure, and make its stale state
+            # explicit instead of replacing it with a misleading empty list.
+            if not error:
+                self._certificates = inventory
+                self._inventory_at = time.time()
+            self._inventory_error = error
+
+    def _persist_summary(self):
+        try:
+            os.makedirs(os.path.dirname(self._summary_file), mode=0o700, exist_ok=True)
+            with self._guard:
+                data = json.dumps(self._summary)
+            fd = os.open(self._summary_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                stream.write(data)
+        except OSError:
+            # The in-memory error/result is still included in every heartbeat.
+            pass
+
+    def renew_once(self):
+        if not self.enabled():
+            return
+        with self._guard:
+            self._summary.update(enabled=True, running=True, last_checked=time.time())
+        results = []
+        error = None
+        try:
+            mappings = _certificate_renewal_mappings()
+            certbot = _certbot_binary()
+            if not certbot:
+                raise ValueError("certbot not found; automatic certificate renewal cannot run")
+            for mapping in mappings:
+                if self._stop.is_set():
+                    break
+                lineage, target = mapping["lineage"], mapping["pem_path"]
+                item = {"lineage": lineage, "target": target, "ok": False,
+                        "renewed": False, "deployed": False, "verification": "not_configured"}
+                try:
+                    with _certificate_operation() as acquired:
+                        if not acquired:
+                            raise ValueError("another Guard config/certificate operation is in progress")
+                        live = os.path.join(os.environ.get("CERTBOT_LIVE_DIR", "/etc/letsencrypt/live"), lineage)
+                        with open(os.path.join(live, "fullchain.pem")) as stream:
+                            before = stream.read()
+                        code, output = _run([certbot, "renew", "--cert-name", lineage,
+                                             "--no-random-sleep-on-renew", "--quiet"], timeout=240)
+                        if code:
+                            raise ValueError("certbot renew failed: " + output[-800:])
+                        with open(os.path.join(live, "fullchain.pem")) as stream:
+                            chain = stream.read()
+                        with open(os.path.join(live, "privkey.pem")) as stream:
+                            key = stream.read()
+                        candidate = chain.rstrip("\n") + "\n" + key
+                        item["renewed"] = chain != before
+                        try:
+                            with open(target) as stream:
+                                current = stream.read()
+                        except FileNotFoundError:
+                            current = None
+                        # Certbot exit 0 also means "not due". Compare actual
+                        # material, and heal a previously failed deployment too.
+                        if candidate != current:
+                            ok, message, verification = _deploy_certificate_pem(target, candidate, mapping)
+                            item.update(ok=ok, message=message, verification=verification, deployed=ok)
+                        elif mapping.get("verify_host"):
+                            verified, detail = _verify_served_certificate(mapping, candidate)
+                            if verified:
+                                item.update(ok=True, message="certificate unchanged and served fingerprint verified", verification=detail)
+                            else:
+                                # A system Certbot timer may already have updated
+                                # the disk file but omitted a HAProxy reload.
+                                ok, message, verification = _deploy_certificate_pem(target, candidate, mapping)
+                                item.update(ok=ok, message=message, verification=verification, deployed=ok)
+                        else:
+                            item.update(ok=True, message="certificate material unchanged; no reload needed")
+                except (OSError, ValueError) as exc:
+                    item["message"] = str(exc)
+                results.append(item)
+            failed = [item["message"] for item in results if not item["ok"]]
+            error = "; ".join(failed)[:2000] if failed else None
+        except (OSError, ValueError) as exc:
+            error = str(exc)
+        except Exception as exc:
+            error = "unexpected certificate renewal failure: " + str(exc)
+        with self._guard:
+            self._summary.update(running=False, last_error=error, results=results)
+            if not error and results:
+                self._summary["last_success"] = time.time()
+        self._persist_summary()
+
+    def start(self):
+        self._thread = threading.Thread(target=self._loop, name="certificate-lifecycle", daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        next_inventory = next_renewal = 0.0
+        while not self._stop.is_set():
+            now = time.monotonic()
+            if now >= next_inventory:
+                self.refresh_inventory()
+                next_inventory = now + _bounded_env_seconds("CERT_INVENTORY_INTERVAL", 300, 60)
+            if self.enabled() and now >= next_renewal and not self._stop.is_set():
+                self.renew_once()
+                if not self._stop.is_set():
+                    self.refresh_inventory()
+                next_renewal = time.monotonic() + _bounded_env_seconds("CERT_RENEW_INTERVAL", 43200, 300)
+            self._stop.wait(1)
+
+    def stop(self):
+        self._stop.set()
+        # Current subprocess/network calls are bounded. Let a live transaction
+        # finish/rollback before systemd terminates this service's cgroup.
+        if self._thread:
+            self._thread.join(timeout=630)
+
+
+def _bounded_env_seconds(name: str, default: int, minimum: int) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, str(default))))
+    except ValueError:
+        return default
+
+
 _ACTIONS = {
     "restart": _action_restart,
     "stop": _action_stop,
@@ -728,7 +1251,13 @@ def handle_action(action: dict | None) -> dict | None:
     handler = _ACTIONS.get(action_type)
     if handler is None:
         return {"type": action_type, "ok": False, "error": f"unknown action: {action_type}"}
-    if action_type in _PARAM_ACTIONS:
+    if action_type in ("restart", "stop", "start", "cert-upload", "cert-delete"):
+        with _certificate_operation() as acquired:
+            if not acquired:
+                return {"type": action_type, "ok": False,
+                        "error": "another Guard config/certificate operation is in progress", "_ts": time.time()}
+            ok, msg = handler(params) if action_type in _PARAM_ACTIONS else handler()
+    elif action_type in _PARAM_ACTIONS:
         ok, msg = handler(params)
     else:
         ok, msg = handler()
@@ -805,76 +1334,94 @@ def main() -> int:
     print(f"[agent] v{AGENT_VERSION} mode={_MODE} node={node_id} "
           f"cfg={cfg_path} haproxy={hav} → {url}")
 
-    last_action_result: dict | None = None
+    stopping = threading.Event()
+    certificates = CertificateLifecycle()
+    certificates.start()
+    old_handlers = {}
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            old_handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, lambda _signum, _frame: stopping.set())
+    try:
+        last_action_result: dict | None = None
 
-    while True:
-        # Check HAProxy service status
-        service_status = "running"
-        if _MODE == "docker":
-            code, out = _run(["docker", "inspect", "-f", "{{.State.Running}}", _CONTAINER], timeout=5)
-            if code != 0 or "true" not in out.lower():
-                service_status = "stopped"
-        elif _MODE == "systemd":
-            code, _ = _run(["systemctl", "is-active", "haproxy"], timeout=5)
-            if code != 0:
-                service_status = "stopped"
+        while not stopping.is_set():
+            # Check HAProxy service status
+            service_status = "running"
+            if _MODE == "docker":
+                code, out = _run(["docker", "inspect", "-f", "{{.State.Running}}", _CONTAINER], timeout=5)
+                if code != 0 or "true" not in out.lower():
+                    service_status = "stopped"
+            elif _MODE == "systemd":
+                code, _ = _run(["systemctl", "is-active", "haproxy"], timeout=5)
+                if code != 0:
+                    service_status = "stopped"
 
-        payload = {
-            "agent_version": AGENT_VERSION,
-            "haproxy_version": hav,
-            "config_version": current_version,
-            "config_hash": config_hash(current_content),
-            "service_status": service_status,
-            "metrics": collect_metrics(stats_addr),
-        }
-        if last_action_result:
-            payload["last_action"] = last_action_result
-            last_action_result = None
-
-        try:
-            reply = heartbeat(url, node_id, token, payload)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            print(f"[agent] heartbeat error: {exc}", file=sys.stderr)
-            time.sleep(interval)
-            continue
-
-        pending = reply.get("action")
-        if pending:
-            print(f"[agent] action received: {pending.get('type')}")
-            last_action_result = handle_action(pending)
+            payload = {
+                "agent_version": AGENT_VERSION,
+                "haproxy_version": hav,
+                "config_version": current_version,
+                "config_hash": config_hash(current_content),
+                "service_status": service_status,
+                "metrics": {**collect_metrics(stats_addr), **certificates.snapshot()},
+            }
             if last_action_result:
-                ok = last_action_result.get("ok", False)
-                status = "OK" if ok else "FAIL"
-                detail = last_action_result.get("error") or last_action_result.get("output", "")
-                print(f"[agent] action {pending['type']}: {status} - {detail[:120]}")
+                payload["last_action"] = last_action_result
 
-        decision = decide(reply.get("desired_version"),
-                          reply.get("desired_config"),
-                          current_version, current_content)
+            try:
+                reply = heartbeat(url, node_id, token, payload)
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                print(f"[agent] heartbeat error: {exc}", file=sys.stderr)
+                time.sleep(interval)
+                continue
 
-        if decision == "adopt":
-            current_version = reply["desired_version"]
-            print(f"[agent] config already current; adopted version {current_version}")
+            last_action_result = None
+            pending = reply.get("action")
+            if pending:
+                print(f"[agent] action received: {pending.get('type')}")
+                last_action_result = handle_action(pending)
+                if last_action_result:
+                    ok = last_action_result.get("ok", False)
+                    status = "OK" if ok else "FAIL"
+                    detail = last_action_result.get("error") or last_action_result.get("output", "")
+                    print(f"[agent] action {pending['type']}: {status} - {detail[:120]}")
 
-        elif decision == "apply":
-            desired = reply["desired_config"]
-            if desired is None:
-                print("[agent] desired_config is None, skipping apply", file=sys.stderr)
-            else:
-                ok, msg = validate_fn(desired)
-                if not ok:
-                    print(f"[agent] desired config failed validation, "
-                          f"keeping current: {msg}", file=sys.stderr)
+            decision = decide(reply.get("desired_version"),
+                              reply.get("desired_config"),
+                              current_version, current_content)
+
+            if decision == "adopt":
+                current_version = reply["desired_version"]
+                print(f"[agent] config already current; adopted version {current_version}")
+
+            elif decision == "apply":
+                desired = reply["desired_config"]
+                if desired is None:
+                    print("[agent] desired_config is None, skipping apply", file=sys.stderr)
                 else:
-                    ok, msg = apply_config_fn(desired, cfg_path, reload_cmd)
-                    if ok:
-                        current_content = desired
-                        current_version = reply["desired_version"]
-                        print(f"[agent] {msg}; now at version {current_version}")
-                    else:
-                        print(f"[agent] {msg}", file=sys.stderr)
+                    with _certificate_operation() as acquired:
+                        if not acquired:
+                            print("[agent] config apply postponed while certificate operation is active", file=sys.stderr)
+                        else:
+                            ok, msg = validate_fn(desired)
+                            if not ok:
+                                print(f"[agent] desired config failed validation, "
+                                      f"keeping current: {msg}", file=sys.stderr)
+                            else:
+                                ok, msg = apply_config_fn(desired, cfg_path, reload_cmd)
+                                if ok:
+                                    current_content = desired
+                                    current_version = reply["desired_version"]
+                                    print(f"[agent] {msg}; now at version {current_version}")
+                                else:
+                                    print(f"[agent] {msg}", file=sys.stderr)
 
-        time.sleep(interval)
+            time.sleep(interval)
+    finally:
+        certificates.stop()
+        for signum, handler in old_handlers.items():
+            signal.signal(signum, handler)
+    return 0
 
 
 if __name__ == "__main__":

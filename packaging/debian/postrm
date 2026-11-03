@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+if [ "$1" = purge ]; then
+    deb-systemd-helper purge @PACKAGE@.service || true
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi
+# Agent identity, Docker volumes and HAProxy config are intentionally retained.
+exit 0

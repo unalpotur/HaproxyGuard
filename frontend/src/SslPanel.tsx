@@ -41,7 +41,7 @@ function CipherRow({ a }: { a: CipherAssessment }) {
   )
 }
 
-export default function SslPanel({ config }: { config: string }) {
+export default function SslPanel({ config, onManageCertificates }: { config: string; onManageCertificates?: () => void }) {
   const [report, setReport] = useState<SslReport | null>(null)
   const [pem, setPem] = useState('')
   const [pemCerts, setPemCerts] = useState<CertificateInfo[] | null>(null)
@@ -59,6 +59,8 @@ export default function SslPanel({ config }: { config: string }) {
 
   return (
     <div className="ssl-panel">
+      <div className="section-intro"><div><h2>Certificate inspection</h2><p>Read certificate expiry, issuer and TLS configuration from the current config or a PEM bundle.</p></div></div>
+      <div className="capability-note"><div><strong>Need to renew a certificate?</strong><p>Open a host in Cluster to request or renew a Let’s Encrypt certificate. The host needs Certbot and a working ACME challenge route. Renewal is started manually.</p>{onManageCertificates && <button onClick={onManageCertificates}>Manage host certificates →</button>}</div></div>
       <div className="ssl-actions">
         <button onClick={scan} disabled={busy}>Scan config certificates</button>
       </div>

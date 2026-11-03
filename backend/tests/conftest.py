@@ -74,7 +74,13 @@ async def client(session_factory, monkeypatch):
     monkeypatch.setattr(cl_mod, "AsyncSessionLocal", session_factory)
     monkeypatch.setattr(fx_mod, "AsyncSessionLocal", session_factory)
 
-    from app.main import app as fastapi_app
+    import app.main as main_mod
+    # Module-level application stores can have been constructed before this
+    # fixture patched the module defaults. Bind the instances too, otherwise
+    # collection order can leak API-test writes into the local development DB.
+    for name in ("principals", "audit", "registry", "channels", "version_store", "fix_engine", "monitor"):
+        monkeypatch.setattr(getattr(main_mod, name), "_sf", session_factory)
+    fastapi_app = main_mod.app
 
     async with AsyncClient(
         transport=ASGITransport(app=fastapi_app), base_url="http://test"

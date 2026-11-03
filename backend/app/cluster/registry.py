@@ -280,12 +280,14 @@ class ClusterRegistry:
             row = await db.get(ClusterNodeRow, node_id)
             if row is None:
                 return None
-            # find previous successful deployment
+            # Version counters define deployment order. Timestamps can tie,
+            # particularly during fast successive deploys (or on SQLite).
             result = await db.execute(
                 select(ClusterDeploymentRow)
                 .where(ClusterDeploymentRow.node_id == node_id)
                 .where(ClusterDeploymentRow.config_content.isnot(None))
-                .order_by(ClusterDeploymentRow.created_at.desc())
+                .where(ClusterDeploymentRow.version > 0)
+                .order_by(ClusterDeploymentRow.version.desc())
                 .limit(2)
             )
             history = list(result.scalars())

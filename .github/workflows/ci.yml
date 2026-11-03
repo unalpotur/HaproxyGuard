@@ -7,6 +7,39 @@ on:
     branches: [main]
 
 jobs:
+  debian-packages:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and inspect debs
+        run: |
+          python packaging/debian/build.py
+          for package in dist/debian/*.deb; do
+            dpkg-deb --info "$package"
+            dpkg-deb --contents "$package"
+          done
+      - name: Check install, upgrade preservation and removal
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./dist/debian/*.deb
+          test "$(stat -c %a /etc/haproxy-guard-agent.env)" = 600
+          test "$(stat -c %a /etc/haproxy-guard/control-plane.env)" = 600
+          sudo cp /etc/haproxy-guard/control-plane.env /tmp/guard-env-before
+          sudo dpkg -i dist/debian/*.deb
+          sudo cmp /etc/haproxy-guard/control-plane.env /tmp/guard-env-before
+          sudo systemd-analyze verify /usr/lib/systemd/system/haproxy-guard*.service
+          sudo apt-get remove -y haproxy-guard-agent haproxy-guard
+          test -f /etc/haproxy-guard-agent.env
+          sudo apt-get purge -y haproxy-guard-agent haproxy-guard
+          test ! -e /etc/haproxy-guard-agent.env
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-deb-packages
+          path: dist/debian/*.deb
+
   backend:
     runs-on: ubuntu-latest
     defaults:
@@ -25,6 +58,12 @@ jobs:
 
       - name: Run tests
         run: pytest -v
+
+      - name: Verify scheduler with local capture SMTP and webhook
+        run: python ../scripts/verify-monitoring-integration.py
+
+      - name: Test Debian package payloads
+        run: pytest ../packaging/debian/test_packages.py -v
 
   frontend:
     runs-on: ubuntu-latest

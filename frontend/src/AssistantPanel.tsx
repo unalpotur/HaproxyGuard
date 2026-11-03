@@ -101,7 +101,7 @@ export default function AssistantPanel({ config }: { config: string }) {
 
           <h4>Root causes</h4>
           {report.root_causes.length === 0
-            ? <p className="empty">No significant issues detected 🎉</p>
+            ? <p className="empty">No significant issues detected.</p>
             : report.root_causes.map((c, i) => <CauseRow key={i} c={c} />)}
 
           <h4>Recommendations</h4>

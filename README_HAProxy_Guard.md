@@ -1,5 +1,8 @@
 # HAProxy Guard
 
+Debian / Ubuntu kurulum paketleri: [Paket üretimi ve kurulum](packaging/debian/README.md).
+`python packaging/debian/build.py` ajan ve yönetim sunucusu için iki `.deb` üretir.
+
 HAProxy Guard is an open-source web platform for managing, visualizing, securing and troubleshooting HAProxy deployments.
 
 It combines:

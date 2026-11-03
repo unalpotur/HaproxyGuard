@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from slowapi import Limiter
@@ -28,6 +28,9 @@ from .metrics.collector import MetricsCollector
 from .db import init_db, close_db, AsyncSessionLocal
 from .orm import PrincipalRow
 from .logging import setup_logging
+from .alerts.monitor import MonitoringService
+from .alerts.models import (AcknowledgeInput, Delivery, Incident, MonitoringSettings,
+                            MonitoringStatus, Silence, SilenceInput)
 
 collector: MetricsCollector | None = None
 fix_engine = FixEngine()
@@ -36,6 +39,8 @@ channels = al.ChannelRegistry()
 version_store = ver.VersionStore()
 principals = authz.PrincipalRegistry()
 audit = authz.AuditLog()
+monitor = MonitoringService(node_provider=lambda: registry.list_nodes(),
+                            collector_provider=lambda: collector)
 
 limiter = Limiter(key_func=get_remote_address, default_limits=["200/minute"])
 
@@ -78,11 +83,14 @@ async def lifespan(app: FastAPI):
         collector = MetricsCollector(StatsSocketClient(stats_addr), interval=interval)
         collector.start()
 
-    yield
-
-    if collector:
-        await collector.stop()
-    await close_db()
+    monitor.start()
+    try:
+        yield
+    finally:
+        await monitor.stop()
+        if collector:
+            await collector.stop()
+        await close_db()
 
 
 app = FastAPI(
@@ -419,12 +427,14 @@ async def get_audit(
 
 async def _evaluate_alerts(body: al.EvaluateInput) -> list[al.Alert]:
     overview = await registry.overview() if body.include_cluster else None
-    return al.evaluate(body.content, body.logs, body.thresholds,
-                       read_certs=body.read_certs, cluster_overview=overview)
+    return await asyncio.to_thread(al.evaluate, body.content, body.logs, body.thresholds,
+                                   read_certs=body.read_certs, cluster_overview=overview)
 
 
 @app.post("/api/alerts/evaluate", response_model=list[al.Alert])
-async def alerts_evaluate(body: al.EvaluateInput) -> list[al.Alert]:
+async def alerts_evaluate(body: al.EvaluateInput,
+                          principal: authz.Principal = Depends(current_principal)) -> list[al.Alert]:
+    await require(principal, "viewer", "alerts.evaluate")
     return await _evaluate_alerts(body)
 
 
@@ -439,7 +449,8 @@ async def alerts_dispatch(
 
 
 @app.get("/api/alerts/channels", response_model=list[al.AlertChannel])
-async def alerts_channels() -> list[al.AlertChannel]:
+async def alerts_channels(principal: authz.Principal = Depends(current_principal)) -> list[al.AlertChannel]:
+    await require(principal, "viewer", "alerts.channels.read")
     return await channels.list()
 
 
@@ -448,7 +459,7 @@ async def alerts_add_channel(
     body: al.ChannelInput,
     principal: authz.Principal = Depends(current_principal),
 ) -> al.AlertChannel:
-    await require(principal, "operator", "alerts.add_channel", body.name)
+    await require(principal, "admin", "alerts.add_channel", body.name)
     return await channels.add(body)
 
 
@@ -457,10 +468,80 @@ async def alerts_remove_channel(
     channel_id: str,
     principal: authz.Principal = Depends(current_principal),
 ) -> dict:
-    await require(principal, "operator", "alerts.remove_channel", channel_id)
+    await require(principal, "admin", "alerts.remove_channel", channel_id)
     if not await channels.remove(channel_id):
         raise HTTPException(status_code=404, detail="Unknown channel")
     return {"removed": channel_id}
+
+
+# Persistent monitoring runs in the API lifespan, independent of browser tabs.
+@app.get("/api/monitoring/settings", response_model=MonitoringSettings)
+async def monitoring_settings(principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "viewer", "monitoring.settings.read")
+    return await monitor.settings()
+
+
+@app.put("/api/monitoring/settings", response_model=MonitoringSettings)
+async def monitoring_configure(body: MonitoringSettings,
+                               principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "admin", "monitoring.settings.write")
+    return await monitor.configure(body)
+
+
+@app.get("/api/monitoring/status", response_model=MonitoringStatus)
+async def monitoring_status(principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "viewer", "monitoring.status.read")
+    return await monitor.status()
+
+
+@app.get("/api/monitoring/incidents", response_model=list[Incident])
+async def monitoring_incidents(status: str | None = None, limit: int = Query(default=100, ge=1, le=500),
+                               principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "viewer", "monitoring.incidents.read")
+    if status is not None and status not in ("pending", "firing", "resolved"):
+        raise HTTPException(status_code=422, detail="status must be pending, firing or resolved")
+    return await monitor.incidents(status, limit)
+
+
+@app.post("/api/monitoring/incidents/{incident_id}/ack", response_model=Incident)
+async def monitoring_ack(incident_id: str, body: AcknowledgeInput,
+                         principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "operator", "monitoring.incident.ack", incident_id)
+    try:
+        return await monitor.acknowledge(incident_id, body.acknowledged, principal.name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Unknown incident")
+
+
+@app.get("/api/monitoring/silences", response_model=list[Silence])
+async def monitoring_silences(principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "viewer", "monitoring.silences.read")
+    return await monitor.silences()
+
+
+@app.post("/api/monitoring/silences", response_model=Silence)
+async def monitoring_silence(body: SilenceInput,
+                             principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "operator", "monitoring.silence.create", body.name)
+    return await monitor.silence(body, principal.name)
+
+
+@app.delete("/api/monitoring/silences/{silence_id}")
+async def monitoring_remove_silence(silence_id: str,
+                                    principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "operator", "monitoring.silence.remove", silence_id)
+    try:
+        await monitor.remove_silence(silence_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Unknown silence")
+    return {"removed": silence_id}
+
+
+@app.get("/api/monitoring/deliveries", response_model=list[Delivery])
+async def monitoring_deliveries(limit: int = Query(default=100, ge=1, le=500),
+                               principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "viewer", "monitoring.deliveries.read")
+    return await monitor.deliveries(limit)
 
 
 # --- Multi-node cluster: control plane ----------------------------------

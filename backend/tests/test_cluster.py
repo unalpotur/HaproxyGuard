@@ -74,7 +74,12 @@ async def test_deploy_by_selector(db, session_factory):
     assert [d.node_id for d in result.deployments] == [edge]
 
 
-async def test_rollback_restores_previous_config(db, session_factory):
+async def test_rollback_restores_previous_config(db, session_factory, monkeypatch):
+    from datetime import datetime, timezone
+    import app.cluster.registry as registry_module
+    # All rows share a timestamp: rollback must still choose the older version.
+    instant = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(registry_module, "_now", lambda: instant)
     reg = ClusterRegistry(session_factory)
     resp = await reg.enroll("n", "10.0.0.1", {})
     nid = resp.node.id

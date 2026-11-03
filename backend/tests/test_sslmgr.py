@@ -124,9 +124,9 @@ def test_scan_reads_real_cert(tmp_path):
     pem = make_cert("disk.example", days_valid=3)
     p = tmp_path / "disk.pem"
     p.write_text(pem)
-    cfg = parse_config(f"frontend web\n    bind *:443 ssl crt {p}\n")
+    cfg = parse_config(f"frontend web\n    bind *:443 ssl crt {p.as_posix()}\n")
     report = scan(cfg, read_files=True)
-    entry = next(e for e in report.certificates if e.reference.path == str(p))
+    entry = next(e for e in report.certificates if e.reference.path == p.as_posix())
     assert entry.readable and entry.certificates[0].subject_cn == "disk.example"
     assert report.summary["critical"] == 1
     assert any("CRITICAL" in a for a in report.alerts)

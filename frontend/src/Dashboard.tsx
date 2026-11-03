@@ -33,9 +33,9 @@ function ClusterNodesCard() {
           {ov && (
             <div className="cluster-overview">
               <span className="stat"><b>{ov.total}</b> total</span>
-              <span className="stat on"><b>{ov.online}</b> online</span>
-              <span className="stat off"><b>{ov.offline}</b> offline</span>
-              <span className="stat pend"><b>{ov.pending}</b> pending</span>
+              <span className="stat on" data-count={ov.online}><b>{ov.online}</b> online</span>
+              <span className="stat off" data-count={ov.offline}><b>{ov.offline}</b> offline</span>
+              <span className="stat pend" data-count={ov.pending}><b>{ov.pending}</b> pending</span>
             </div>
           )}
         </div>
@@ -153,7 +153,7 @@ export default function Dashboard() {
   const [connected, setConnected] = useState(false)
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) ?? '')
   const [needToken, setNeedToken] = useState(false)
-  const historyRef = useRef<Map<string, number[]>>(new Map())
+  const [history, setHistory] = useState<Record<string, number[]>>({})
   const wsRef = useRef<WebSocket | null>(null)
 
   const connect = useCallback(() => {
@@ -178,19 +178,22 @@ export default function Dashboard() {
         return
       }
       setError(snap.ok ? null : snap.error ?? null)
-      const hist = historyRef.current
-      for (const row of snap.rows ?? []) {
-        const key = `${row.pxname}/${row.svname}`
-        const arr = hist.get(key) ?? []
-        arr.push(Number(row.rate || row.req_rate || 0))
-        if (arr.length > 60) arr.shift()
-        hist.set(key, arr)
-      }
+      setHistory(previous => {
+        const next = { ...previous }
+        for (const row of snap.rows ?? []) {
+          const key = `${row.pxname}/${row.svname}`
+          next[key] = [...(previous[key] ?? []), Number(row.rate || row.req_rate || 0)].slice(-60)
+        }
+        return next
+      })
       setSnapshot(snap)
     }
   }, [token])
 
-  useEffect(() => { connect(); return () => wsRef.current?.close() }, [connect])
+  useEffect(() => {
+    const initial = setTimeout(connect, 0)
+    return () => { clearTimeout(initial); wsRef.current?.close() }
+  }, [connect])
 
   const saveToken = (v: string) => {
     setToken(v)
@@ -249,7 +252,7 @@ export default function Dashboard() {
                   <td><span className="dot" style={{ background: STATUS_COLOR(r.status) }} /> {r.status}</td>
                   <td>{r.scur}</td>
                   <td>{r.rate || r.req_rate}</td>
-                  <td><Sparkline values={historyRef.current.get(key) ?? []} /></td>
+                  <td><Sparkline values={history[key] ?? []} /></td>
                   <td>{r.hrsp_2xx}</td>
                   <td>{r.hrsp_4xx}</td>
                   <td className={Number(r.hrsp_5xx) > 0 ? 'warn' : ''}>{r.hrsp_5xx}</td>

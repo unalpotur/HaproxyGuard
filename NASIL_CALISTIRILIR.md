@@ -1,5 +1,8 @@
 # HAProxy Guard — Nasıl Çalıştırılır
 
+Debian / Ubuntu için [`.deb` paket kurulumunu](packaging/debian/README.md) kullanabilirsiniz.
+Ajan paketi systemd servisini kurar; yönetim sunucusu paketi Docker Compose mimarisini korur.
+
 ## Ön Gereksinimler
 
 | Araç | Minimum Sürüm | Kontrol |

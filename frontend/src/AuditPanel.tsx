@@ -18,9 +18,9 @@ export default function AuditPanel() {
   }, [])
 
   useEffect(() => {
-    void refresh()
+    const initial = setTimeout(() => void refresh(), 0)
     const t = setInterval(() => void refresh(), 5000)
-    return () => clearInterval(t)
+    return () => { clearTimeout(initial); clearInterval(t) }
   }, [refresh])
 
   return (

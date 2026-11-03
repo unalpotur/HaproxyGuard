@@ -428,20 +428,20 @@ export const clusterRemove = async (nodeId: string): Promise<void> => {
   if (!res.ok) throw new Error(`delete failed: ${res.status}`)
 }
 
-export const alertsEvaluate = (content: string, logs: string) =>
-  postJson<Alert[]>('/api/alerts/evaluate', { content, logs: logs || null })
+export const alertsEvaluate = (content: string, logs: string, options?: { readCerts: boolean; certExpiryDays: number }) =>
+  postJson<Alert[]>('/api/alerts/evaluate', { content, logs: logs || null,
+    read_certs: options?.readCerts ?? false,
+    thresholds: { cert_expiry_days: options?.certExpiryDays ?? 30 } })
 
-export const alertsDispatch = (content: string, logs: string) =>
-  postJson<DispatchResult>('/api/alerts/dispatch', { content, logs: logs || null })
+export const alertsDispatch = (content: string, logs: string, options?: { readCerts: boolean; certExpiryDays: number }) =>
+  postJson<DispatchResult>('/api/alerts/dispatch', { content, logs: logs || null,
+    read_certs: options?.readCerts ?? false,
+    thresholds: { cert_expiry_days: options?.certExpiryDays ?? 30 } })
 
-export const alertChannels = async (): Promise<AlertChannel[]> => {
-  const res = await fetch('/api/alerts/channels')
-  if (!res.ok) throw new Error(`/api/alerts/channels failed: ${res.status}`)
-  return res.json()
-}
+export const alertChannels = () => getJson<AlertChannel[]>('/api/alerts/channels')
 
 export const addAlertChannel = (name: string, type: string, url: string, min_severity: string) =>
-  postJson<AlertChannel>('/api/alerts/channels', { name, type, url, min_severity })
+  monitoringJson<AlertChannel>('/api/alerts/channels', 'POST', { name, type, url, min_severity })
 
 export const removeAlertChannel = async (id: string): Promise<void> => {
   const res = await fetch(`/api/alerts/channels/${id}`, { method: 'DELETE', headers: authHeaders() })
@@ -482,3 +482,101 @@ export interface NodeCert {
   days_remaining: number | null
   sans: string[]
 }
+
+export interface MonitoringSettings {
+  enabled: boolean
+  poll_interval_seconds: number
+  failure_delay_seconds: number
+  recovery_delay_seconds: number
+  repeat_interval_seconds: number
+  cert_expiry_days: number[]
+  config_path: string
+  read_local_certs: boolean
+}
+
+export interface MonitoringStatus {
+  running: boolean
+  last_run: string | null
+  last_error: string | null
+  active_incidents: number
+  pending_deliveries: number
+  smtp_configured: boolean
+}
+
+export interface MonitoringIncident {
+  id: string
+  fingerprint: string
+  kind: string
+  severity: string
+  status: 'pending' | 'firing' | 'resolved'
+  title: string
+  detail: string
+  node_id: string | null
+  target: string
+  first_seen: string
+  last_seen: string
+  resolved_at: string | null
+  acknowledged: boolean
+  acknowledged_by: string | null
+}
+
+export interface MonitoringSilenceInput {
+  name: string
+  node_id: string | null
+  kind: string | null
+  starts_at: string
+  ends_at: string
+}
+
+export interface MonitoringSilence extends MonitoringSilenceInput {
+  id: string
+  created_by: string
+}
+
+export interface MonitoringDelivery {
+  id: string
+  incident_id: string
+  channel_id: string
+  event: string
+  status: 'pending' | 'sending' | 'sent' | 'failed' | 'suppressed'
+  attempts: number
+  next_attempt: string
+  created_at: string
+  sent_at: string | null
+  last_error: string | null
+}
+
+async function monitoringJson<T>(path: string, method: 'POST' | 'PUT' | 'DELETE', body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: authHeaders(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  })
+  if (!res.ok) {
+    let detail = ''
+    try {
+      const payload = await res.json() as { detail?: unknown }
+      if (typeof payload.detail === 'string') detail = payload.detail
+      else if (Array.isArray(payload.detail)) detail = payload.detail.map(item =>
+        typeof item === 'object' && item !== null && 'msg' in item ? String(item.msg) : '').filter(Boolean).join('; ')
+    } catch { /* Some reverse proxies return HTML error pages. */ }
+    throw new Error(`${detail || 'Monitoring request failed'} (HTTP ${res.status})`)
+  }
+  return res.json()
+}
+
+export const monitoringSettings = () => getJson<MonitoringSettings>('/api/monitoring/settings')
+export const saveMonitoringSettings = (body: MonitoringSettings) =>
+  monitoringJson<MonitoringSettings>('/api/monitoring/settings', 'PUT', body)
+export const monitoringStatus = () => getJson<MonitoringStatus>('/api/monitoring/status')
+export const monitoringIncidents = (limit = 100) =>
+  getJson<MonitoringIncident[]>(`/api/monitoring/incidents?limit=${limit}`)
+export const acknowledgeIncident = (id: string, acknowledged: boolean) =>
+  monitoringJson<MonitoringIncident>(`/api/monitoring/incidents/${encodeURIComponent(id)}/ack`, 'POST', { acknowledged })
+export const monitoringSilences = () => getJson<MonitoringSilence[]>('/api/monitoring/silences')
+export const addMonitoringSilence = (body: MonitoringSilenceInput) =>
+  monitoringJson<MonitoringSilence>('/api/monitoring/silences', 'POST', body)
+export const removeMonitoringSilence = (id: string) =>
+  monitoringJson<{ removed: string }>(`/api/monitoring/silences/${encodeURIComponent(id)}`, 'DELETE')
+export const monitoringDeliveries = (limit = 100) =>
+  getJson<MonitoringDelivery[]>(`/api/monitoring/deliveries?limit=${limit}`)

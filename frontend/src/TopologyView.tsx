@@ -5,9 +5,9 @@ import type { TopologyGraph } from './api'
 
 const COLUMN_X: Record<string, number> = { frontend: 0, backend: 320, server: 640 }
 const NODE_STYLE: Record<string, React.CSSProperties> = {
-  frontend: { background: '#1d4ed8', color: 'white', border: 'none' },
-  backend: { background: '#047857', color: 'white', border: 'none' },
-  server: { background: '#334155', color: 'white', border: 'none' },
+  frontend: { background: '#212023', color: '#f2f2f3', border: '1px solid #79ace9' },
+  backend: { background: '#212023', color: '#f2f2f3', border: '1px solid #777782' },
+  server: { background: '#1a191e', color: '#f2f2f3', border: '1px solid #48484e' },
 }
 
 function layout(graph: TopologyGraph): { nodes: Node[]; edges: Edge[] } {
@@ -25,11 +25,11 @@ function layout(graph: TopologyGraph): { nodes: Node[]; edges: Edge[] } {
         label: (
           <div>
             <strong>{n.label}</strong>
-            {sub && <div style={{ fontSize: 11, opacity: 0.8 }}>{sub}</div>}
+            {sub && <div style={{ fontSize: 12, color: '#b4b4bd', marginTop: 4 }}>{sub}</div>}
           </div>
         ),
       },
-      style: { ...NODE_STYLE[n.type], borderRadius: 8, padding: 8, width: 220 },
+      style: { ...NODE_STYLE[n.type], borderRadius: 6, padding: 12, width: 220, fontSize: 13 },
       sourcePosition: Position.Right,
       targetPosition: Position.Left,
     }
@@ -39,7 +39,7 @@ function layout(graph: TopologyGraph): { nodes: Node[]; edges: Edge[] } {
     source: e.source,
     target: e.target,
     label: e.label || undefined,
-    animated: e.label === 'default',
+    animated: false,
     markerEnd: { type: MarkerType.ArrowClosed },
   }))
   return { nodes, edges }
@@ -48,7 +48,7 @@ function layout(graph: TopologyGraph): { nodes: Node[]; edges: Edge[] } {
 export default function TopologyView({ graph }: { graph: TopologyGraph }) {
   const { nodes, edges } = useMemo(() => layout(graph), [graph])
   return (
-    <div style={{ height: '100%' }}>
+    <div className="topology-canvas">
       <ReactFlow nodes={nodes} edges={edges} fitView colorMode="dark">
         <Background />
         <Controls />

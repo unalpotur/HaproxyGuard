@@ -1,0 +1,19 @@
+[Unit]
+Description=HAProxy Guard host agent
+After=network-online.target haproxy.service docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/haproxy-guard-agent.env
+Environment=STATE_FILE=/var/lib/haproxy-guard-agent/state.json
+StateDirectory=haproxy-guard-agent
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -u /usr/lib/haproxy-guard/haproxy_guard_agent.py
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=660
+
+[Install]
+WantedBy=multi-user.target

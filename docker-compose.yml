@@ -1,10 +1,11 @@
 services:
   db:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: haproxyguard
       POSTGRES_USER: guard
-      POSTGRES_PASSWORD: guard
+      POSTGRES_PASSWORD: ${HG_DB_PASSWORD:-guard}
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -14,6 +15,7 @@ services:
       retries: 10
 
   api:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: docker/backend.Dockerfile
@@ -25,12 +27,19 @@ services:
       - /etc/haproxy:/etc/haproxy:ro
       - ./scripts:/opt/haproxy-guard/scripts:ro
     environment:
-      DATABASE_URL: "postgresql+asyncpg://guard:guard@db:5432/haproxyguard"
+      DATABASE_URL: "postgresql+asyncpg://guard:${HG_DB_PASSWORD:-guard}@db:5432/haproxyguard"
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       HG_ADMIN_KEY: ${HG_ADMIN_KEY:-}
+      HG_SMTP_HOST: ${HG_SMTP_HOST:-}
+      HG_SMTP_PORT: ${HG_SMTP_PORT:-587}
+      HG_SMTP_USERNAME: ${HG_SMTP_USERNAME:-}
+      HG_SMTP_PASSWORD: ${HG_SMTP_PASSWORD:-}
+      HG_SMTP_FROM: ${HG_SMTP_FROM:-}
+      HG_SMTP_TLS: ${HG_SMTP_TLS:-starttls}
+      HG_SMTP_TIMEOUT: ${HG_SMTP_TIMEOUT:-10}
       HAPROXY_STATS_ADDR: ${HAPROXY_STATS_ADDR:-host.docker.internal:9999}
       HG_LOCAL_CONFIG: /etc/haproxy/haproxy.cfg
-      GUARD_PUBLIC_URL: ${GUARD_PUBLIC_URL:-http://localhost:7000}
+      GUARD_PUBLIC_URL: ${GUARD_PUBLIC_URL:-http://localhost:8080}
     depends_on:
       db:
         condition: service_healthy
@@ -42,6 +51,7 @@ services:
 
   # React UI served by nginx; proxies /api (and the metrics WebSocket) to api.
   web:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: docker/frontend.Dockerfile
@@ -83,10 +93,11 @@ services:
   #   host network stack.  Stop system HAProxy first if it was running.
   haproxy-prod:
     image: haproxy:2.9-alpine
+    container_name: haproxy-prod
     profiles: [prod]
     network_mode: host
     volumes:
-      - ${HAPROXY_CFG:-/etc/haproxy/haproxy.cfg}:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ${HAPROXY_CONFIG_DIR:-/etc/haproxy}:/usr/local/etc/haproxy:ro
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "haproxy", "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]

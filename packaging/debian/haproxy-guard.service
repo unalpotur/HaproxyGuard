@@ -1,0 +1,18 @@
+[Unit]
+Description=HAProxy Guard control plane
+Requires=docker.service
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/usr/share/haproxy-guard/source
+ExecStart=/usr/bin/docker compose --project-name haproxy-guard --env-file /etc/haproxy-guard/control-plane.env up -d --build --wait
+ExecStop=/usr/bin/docker compose --project-name haproxy-guard --env-file /etc/haproxy-guard/control-plane.env stop
+TimeoutStartSec=900
+TimeoutStopSec=120
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
