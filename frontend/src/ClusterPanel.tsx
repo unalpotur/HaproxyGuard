@@ -37,7 +37,10 @@ function parseLabels(s: string): Record<string, string> {
   return out
 }
 
-export default function ClusterPanel({ config, onConfigChange }: { config: string; onConfigChange?: (c: string) => void }) {
+export default function ClusterPanel({ config, bundleFiles = {}, onLoadConfig, certificateNodeId, sourceLabel }: {
+  config: string; bundleFiles?: Record<string, string>; onLoadConfig?: (node: ClusterNode) => void;
+  certificateNodeId?: string | null; sourceLabel: string
+}) {
   const [nodes, setNodes] = useState<ClusterNode[]>([])
   const [overview, setOverview] = useState<ClusterOverview | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -52,14 +55,8 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
   const [manageMode, setManageMode] = useState("auto")
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  // The node we are currently fetching config from, plus the timestamp of its
-  // previous action result — so we only adopt a result newer than that.
-  const [fetching, setFetching] = useState<{ id: string; since: number } | null>(null)
-  // Auxiliary files (certs/maps/errorfiles) captured with the last fetched
-  // config, shipped alongside it on the next deploy. path -> base64.
-  const [bundleFiles, setBundleFiles] = useState<Record<string, string>>({})
   // Per-node certificate panel: which node is expanded + the issue-cert form.
-  const [certFor, setCertFor] = useState<string | null>(null)
+  const [certFor, setCertFor] = useState<string | null>(certificateNodeId ?? null)
   const [cDomains, setCDomains] = useState('')
   const [cEmail, setCEmail] = useState('')
   const [cPem, setCPem] = useState('')
@@ -159,46 +156,7 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
     setNotice(`cert-issue (${cDry ? 'dry-run' : 'GERÇEK'}) queued for ${cDomains} — sonuç bir sonraki heartbeat'te`)
   })
 
-  // Fetch the live config + its referenced files (certs/maps/errorfiles) from a
-  // node into the editor. We queue the action and remember which node we asked
-  // (and the timestamp of its last result) so the effect below adopts only the
-  // fresh result for that node.
-  const fetchConfig = (n: ClusterNode) => guard(async () => {
-    const since = (n.last_action_result?._ts as number | undefined) ?? 0
-    await nodeAction(n.id, 'config-bundle', {})
-    setFetching({ id: n.id, since })
-    setNotice(`Fetching config from ${n.name} — applies on next agent heartbeat`)
-  })
-
-  // Adopt a config-bundle result only once, only for the node we explicitly
-  // asked, and only when it is newer than the request. This prevents the 5s
-  // refresh loop from continuously overwriting the editor with a stale result.
-  useEffect(() => {
-    if (!fetching) return
-    const n = nodes.find((x) => x.id === fetching.id)
-    const r = n?.last_action_result
-    if (!r || r.type !== 'config-bundle') return
-    if (((r._ts as number | undefined) ?? 0) <= fetching.since) return
-    const adopt = setTimeout(() => {
-    if (r.ok && r.output && onConfigChange) {
-      try {
-        const bundle = JSON.parse(atob(r.output as string)) as
-          { config: string; files: Record<string, string> }
-        onConfigChange(atob(bundle.config))
-        setBundleFiles(bundle.files || {})
-        const fileNames = Object.keys(bundle.files || {})
-        setNotice(`Config fetched from ${n!.name}` +
-          (fileNames.length
-            ? ` with ${fileNames.length} file(s): ${fileNames.map(shortPath).join(', ')}`
-            : ' (no extra files)'))
-      } catch { setError('failed to decode fetched config bundle') }
-    } else if (!r.ok) {
-      setError(`config-bundle failed on ${n!.name}: ${(r.error as string) ?? 'unknown error'}`)
-    }
-    setFetching(null)
-    }, 0)
-    return () => clearTimeout(adopt)
-  }, [nodes, fetching, onConfigChange])
+  const fetchConfig = (node: ClusterNode) => onLoadConfig?.(node)
 
   return (
     <div className="cluster-panel">
@@ -231,8 +189,9 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
             <input placeholder="role=edge,env=prod" value={labels} onChange={(e) => setLabels(e.target.value)} /></label>
         </div>
         <div className="field-grid">
-          <label className="fld"><span>SSH host</span>
-            <input placeholder="for auto-install" value={sshHost} onChange={(e) => setSshHost(e.target.value)} /></label>
+          <label className="fld"><span>SSH host (optional)</span>
+            <input placeholder={address.trim() || 'Defaults to Address'} aria-describedby="ssh-host-hint" value={sshHost} onChange={(e) => setSshHost(e.target.value)} />
+            <small id="ssh-host-hint">Leave blank to use Address. Set only if SSH uses a different host.</small></label>
           <label className="fld"><span>SSH user</span>
             <input placeholder="root" value={sshUser} onChange={(e) => setSshUser(e.target.value)} /></label>
           <label className="fld"><span>SSH password</span>
@@ -254,10 +213,10 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
       </div>
 
       <div className="deploy-bar">
-        <button className="primary" onClick={deploy} disabled={selected.size === 0}>
+        <button className="primary" onClick={deploy} disabled={selected.size === 0 || !config.trim()}>
           ⬆ Deploy editor config{selected.size > 0 ? ` → ${selected.size} node(s)` : ''}
         </button>
-        <small>Validates with <code>haproxy -c</code>, then pushes the editor config to the selected nodes.</small>
+        <small>Source: <strong>{sourceLabel}</strong>. Validates with <code>haproxy -c</code>, then pushes this working copy to the checked deployment targets.</small>
       </div>
 
       <div className="node-wrap">
@@ -291,7 +250,7 @@ export default function ClusterPanel({ config, onConfigChange }: { config: strin
                     <button className="ico start" onClick={() => act(n.id, 'start')} title="Start HAProxy">▶</button>
                   </span>
                   <button className={`ico${certFor === n.id ? ' on' : ''}`} onClick={() => openCerts(n)} title="Sertifikalar (süre + Let's Encrypt)">TLS</button>
-                  <button className="ico fetch" onClick={() => fetchConfig(n)} title="Fetch HAProxy config into the editor">Config</button>
+                  <button className="ico fetch" disabled={n.status !== 'online'} onClick={() => fetchConfig(n)} title="Select this server and fetch its config into the workspace">Config</button>
                   {import.meta.env.DEV && tokens[n.id] &&
                     <button className="ico" onClick={() => checkIn(n.id)} title="DEV ONLY: simulate an agent heartbeat with fake version info">sim</button>}
                   <button className="ico" onClick={() => guard(() => clusterRollback(n.id).then(() => undefined))} title="Roll back to the previous config">↶</button>

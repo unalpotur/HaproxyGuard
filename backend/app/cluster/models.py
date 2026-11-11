@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pydantic import BaseModel, Field
+import re
+from typing import Literal
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 NodeStatus = str  # online | offline | pending
+SSH_HOST_PATTERN = r"^[A-Za-z0-9:][A-Za-z0-9.:%_-]*$"
 
 
 class Node(BaseModel):
@@ -31,11 +34,25 @@ class EnrollInput(BaseModel):
     name: str
     address: str
     labels: dict[str, str] = Field(default_factory=dict)
-    ssh_host: str | None = None
-    ssh_user: str | None = None
+    ssh_host: str | None = Field(default=None, pattern=SSH_HOST_PATTERN)
+    ssh_user: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_-]*[$]?$")
     ssh_password: str | None = None
     auto_deploy: bool = False
-    manage_mode: str = "auto"  # auto | systemd | docker
+    manage_mode: Literal["auto", "systemd", "docker"] = "auto"
+
+    @field_validator("ssh_host", mode="before")
+    @classmethod
+    def normalize_ssh_host(cls, value):
+        return (value.strip() or None) if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def default_ssh_host(self):
+        if self.auto_deploy and self.ssh_host is None:
+            host = self.address.strip()
+            if not re.fullmatch(SSH_HOST_PATTERN, host):
+                raise ValueError("Address must be a valid SSH hostname or IP for auto-install")
+            self.ssh_host = host
+        return self
 
 
 class EnrollResponse(BaseModel):
@@ -95,7 +112,7 @@ class HeartbeatInput(BaseModel):
 class HeartbeatResult(BaseModel):
     desired_version: int | None = None
     desired_config: str | None = None  # populated only when the agent is behind
-    desired_files: dict | None = None  # path -> base64, written before applying config
+    desired_files: dict | None = None  # path -> base64; null value removes a previously managed file
     action: dict | None = None  # pending action {type, params} for the agent to execute
 
 

@@ -57,8 +57,9 @@ def session_factory(engine) -> async_sessionmaker[AsyncSession]:
 # ---------------------------------------------------------------------------
 
 @pytest_asyncio.fixture
-async def client(session_factory, monkeypatch):
+async def client(db, session_factory, monkeypatch):
     """AsyncClient pointed at the FastAPI app with DB wired to SQLite."""
+    monkeypatch.setenv("HG_ALLOW_ANONYMOUS", "1")
     import app.db as db_mod
     import app.versions.store as vs_mod
     import app.authz.registry as authz_mod

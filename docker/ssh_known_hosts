@@ -1,0 +1,2 @@
+# Add HAProxy hosts' SSH public host keys here after verifying their fingerprints
+# through a trusted channel. Auto-deploy refuses untrusted or changed host keys.

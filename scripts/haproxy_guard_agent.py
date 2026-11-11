@@ -82,10 +82,10 @@ def parse_haproxy_version(text: str) -> str | None:
     return m.group(1) if m else None
 
 
-def decide(desired_version, desired_config, current_version, current_content) -> str:
-    if desired_version is None:
+def decide(desired_version, desired_config, current_version, current_content, desired_files=None) -> str:
+    if desired_version is None or desired_config is None:
         return "noop"
-    if desired_config is not None and desired_config == current_content:
+    if desired_config == current_content and not desired_files:
         return "adopt"
     return "apply"
 
@@ -251,22 +251,60 @@ def _read_b64(path: str) -> str | None:
         return None
 
 
-def write_aux_files(files: dict | None) -> None:
-    """Write auxiliary files (path -> base64) before applying a config."""
-    for path, b64 in (files or {}).items():
-        if not _is_allowed(path):
-            print(f"[agent] skipping unsafe aux path: {path}", file=sys.stderr)
-            continue
+def _replace_aux_file(path: str, data: bytes, mode: int = 0o600) -> None:
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".guard-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            os.fchmod(stream.fileno(), mode)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def apply_config_bundle(content: str, files: dict | None, cfg_path: str,
+                        reload_cmd: list[str]) -> tuple[bool, str]:
+    """Validate and reload a config with its files; restore files on failure."""
+    snapshots = {}
+    try:
+        decoded = {}
+        # Validate the entire file set before touching disk.
+        for path, encoded in (files or {}).items():
+            if (not _is_allowed(path) or not _is_allowed(os.path.realpath(path))
+                    or os.path.realpath(path) == os.path.realpath(cfg_path)):
+                raise ValueError(f"unsafe auxiliary path: {path}")
+            decoded[path] = base64.b64decode(encoded, validate=True) if encoded is not None else None
+        for path, data in decoded.items():
+            if os.path.exists(path):
+                with open(path, "rb") as stream:
+                    snapshots[path] = (stream.read(), stat.S_IMODE(os.stat(path).st_mode))
+            else:
+                snapshots[path] = None
+            if data is None:
+                if os.path.exists(path):
+                    os.unlink(path)
+            else:
+                _replace_aux_file(path, data)
+        ok, message = validate_fn(content)
+        if ok:
+            ok, message = apply_config_fn(content, cfg_path, reload_cmd)
+        if ok:
+            return True, message
+    except (OSError, ValueError, TypeError) as exc:
+        message = str(exc)
+    for path, previous in snapshots.items():
         try:
-            data = base64.b64decode(b64)
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(data)
-            print(f"[agent] wrote aux file {path} ({len(data)} bytes)")
-        except (OSError, ValueError) as exc:
-            print(f"[agent] failed to write {path}: {exc}", file=sys.stderr)
+            if previous is None:
+                if os.path.exists(path):
+                    os.unlink(path)
+            else:
+                _replace_aux_file(path, previous[0], previous[1])
+        except OSError as exc:
+            message += f"; restoring {path} failed: {exc}"
+    return False, message
 
 
 # ── state persistence ────────────────────────────────────────────────────
@@ -1388,7 +1426,7 @@ def main() -> int:
 
             decision = decide(reply.get("desired_version"),
                               reply.get("desired_config"),
-                              current_version, current_content)
+                              current_version, current_content, reply.get("desired_files"))
 
             if decision == "adopt":
                 current_version = reply["desired_version"]
@@ -1403,18 +1441,13 @@ def main() -> int:
                         if not acquired:
                             print("[agent] config apply postponed while certificate operation is active", file=sys.stderr)
                         else:
-                            ok, msg = validate_fn(desired)
-                            if not ok:
-                                print(f"[agent] desired config failed validation, "
-                                      f"keeping current: {msg}", file=sys.stderr)
+                            ok, msg = apply_config_bundle(desired, reply.get("desired_files"), cfg_path, reload_cmd)
+                            if ok:
+                                current_content = desired
+                                current_version = reply["desired_version"]
+                                print(f"[agent] {msg}; now at version {current_version}")
                             else:
-                                ok, msg = apply_config_fn(desired, cfg_path, reload_cmd)
-                                if ok:
-                                    current_content = desired
-                                    current_version = reply["desired_version"]
-                                    print(f"[agent] {msg}; now at version {current_version}")
-                                else:
-                                    print(f"[agent] {msg}", file=sys.stderr)
+                                print(f"[agent] {msg}", file=sys.stderr)
 
             time.sleep(interval)
     finally:

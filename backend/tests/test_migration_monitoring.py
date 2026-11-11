@@ -29,7 +29,12 @@ def test_production_migrations_match_orm_and_preserve_existing_node(tmp_path):
         db.execute("""INSERT INTO cluster_nodes
             (id,name,address,labels,enrolled_at,metrics,token_hash,version_counter)
             VALUES ('old-node','Existing edge','127.0.0.1','{}','2026-01-01','{}','hash',0)""")
+    migrate(url, "0004")
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE cluster_nodes SET ssh_password='synthetic-legacy-password'")
     migrate(url, "head")
+    with sqlite3.connect(path) as db:
+        assert "ssh_password" not in {row[1] for row in db.execute("PRAGMA table_info(cluster_nodes)")}
 
     async def verify():
         engine = create_async_engine(url)

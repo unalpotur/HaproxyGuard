@@ -44,6 +44,64 @@ def test_decide_adopt_when_content_already_matches():
     assert agent.decide(2, "same", 1, "same") == "adopt"
 
 
+def test_same_config_with_new_auxiliary_files_requires_apply():
+    assert agent.decide(2, "same", 1, "same", {"/etc/haproxy/site.pem": "QQ=="}) == "apply"
+    assert agent.decide(2, None, 2, "same") == "noop"
+
+
+@pytest.mark.parametrize("failure", [None, "validation", "reload"])
+def test_bundle_files_are_present_for_validation_and_restored_on_failure(tmp_path, monkeypatch, failure):
+    import base64
+    certificate = tmp_path / "site.pem"
+    certificate.write_bytes(b"old certificate")
+    certificate.chmod(0o640)
+    new_file = tmp_path / "new.map"
+    monkeypatch.setattr(agent, "_ALLOWED_ROOTS", (str(tmp_path) + "/",))
+
+    def validate(content):
+        assert certificate.read_bytes() == b"new certificate"
+        assert new_file.read_bytes() == b"map"
+        return failure != "validation", "validation result"
+
+    monkeypatch.setattr(agent, "validate_fn", validate)
+    monkeypatch.setattr(agent, "apply_config_fn", lambda *args: (failure != "reload", "reload result"))
+    files = {str(certificate): base64.b64encode(b"new certificate").decode(),
+             str(new_file): base64.b64encode(b"map").decode()}
+    ok, _ = agent.apply_config_bundle("new config", files, str(tmp_path / "haproxy.cfg"), [])
+    assert ok == (failure is None)
+    assert certificate.read_bytes() == (b"new certificate" if ok else b"old certificate")
+    assert new_file.exists() == ok
+    assert certificate.stat().st_mode & 0o777 == (0o600 if ok else 0o640)
+
+
+def test_bundle_rejects_unsafe_path_before_writing(tmp_path, monkeypatch):
+    safe = tmp_path / "site.pem"
+    safe.write_bytes(b"unchanged")
+    monkeypatch.setattr(agent, "_ALLOWED_ROOTS", (str(tmp_path) + "/",))
+    ok, message = agent.apply_config_bundle("config", {str(safe): "QQ==", "/etc/passwd": "QQ=="},
+                                           str(tmp_path / "haproxy.cfg"), [])
+    assert not ok
+    assert "unsafe" in message
+    assert safe.read_bytes() == b"unchanged"
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_bundle_deletions_are_restored_when_validation_fails(tmp_path, monkeypatch, valid):
+    extra = tmp_path / "new.pem"
+    extra.write_bytes(b"introduced in newer deployment")
+    monkeypatch.setattr(agent, "_ALLOWED_ROOTS", (str(tmp_path) + "/",))
+
+    def validate(content):
+        assert not extra.exists()
+        return valid, "validation"
+
+    monkeypatch.setattr(agent, "validate_fn", validate)
+    monkeypatch.setattr(agent, "apply_config_fn", lambda *args: (True, "reloaded"))
+    ok, _ = agent.apply_config_bundle("config", {str(extra): None}, str(tmp_path / "haproxy.cfg"), [])
+    assert ok == valid
+    assert extra.exists() != valid
+
+
 # ── _run helper ─────────────────────────────────────────────────────────
 
 

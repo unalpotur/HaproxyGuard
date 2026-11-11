@@ -7,6 +7,7 @@ Node tokens are stored as SHA-256 hashes; comparison is constant-time.
 from __future__ import annotations
 
 import hashlib
+import json
 import hmac
 import secrets
 import uuid
@@ -97,7 +98,7 @@ class ClusterRegistry:
 
     async def enroll(self, name: str, address: str, labels: dict[str, str],
                      ssh_host: str | None = None, ssh_user: str | None = None,
-                     ssh_password: str | None = None, auto_deploy: bool = False, manage_mode: str = "auto") -> EnrollResponse:
+                     auto_deploy: bool = False, manage_mode: str = "auto") -> EnrollResponse:
         node_id = "node_" + uuid.uuid4().hex[:10]
         token = secrets.token_urlsafe(32)
         async with self._sf() as db:
@@ -108,7 +109,6 @@ class ClusterRegistry:
                 version_counter=0,
                 ssh_host=ssh_host,
                 ssh_user=ssh_user,
-                ssh_password=ssh_password,
                 deploy_status="deploying" if auto_deploy else "pending",
             )
             db.add(row)
@@ -147,7 +147,13 @@ class ClusterRegistry:
             if payload.config_hash is not None:
                 row.config_hash = payload.config_hash
             if payload.metrics:
-                row.metrics = payload.metrics
+                # Older agents send runtime metrics without certificate telemetry.
+                # Keep their last read-only inventory until a new one arrives.
+                cached = row.metrics or {}
+                certificate_keys = ("certificates", "certificate_inventory_at", "certificate_inventory_error")
+                row.metrics = {**{k: cached[k] for k in certificate_keys if k in cached
+                                  and k not in payload.metrics and "certificates" not in payload.metrics},
+                               **payload.metrics}
             if getattr(payload, "service_status", None):
                 row.service_status = payload.service_status
             if getattr(payload, "last_action", None):
@@ -155,6 +161,26 @@ class ClusterRegistry:
                 # tell a fresh action result apart from one left over from an
                 # earlier action (the row keeps the last result indefinitely).
                 row.last_action_result = {**payload.last_action, "_ts": _now().timestamp()}
+                if payload.last_action.get("type") == "cert-list":
+                    if payload.last_action.get("ok"):
+                        try:
+                            inventory = json.loads(payload.last_action.get("output", ""))
+                            if not isinstance(inventory, list) or any(not isinstance(c, dict) for c in inventory):
+                                raise ValueError("Invalid certificate inventory")
+                            # Store public metadata only, even if an agent sends extra fields.
+                            public = [{**{k: c.get(k) for k in (
+                                "path", "subject_cn", "issuer_cn", "days_remaining", "sans")},
+                                "not_after": c.get("not_after_full") or c.get("not_after")}
+                                for c in inventory]
+                            row.metrics = {**(row.metrics or {}), "certificates": public,
+                                           "certificate_inventory_at": _now().timestamp(),
+                                           "certificate_inventory_error": None}
+                        except (ValueError, TypeError):
+                            row.metrics = {**(row.metrics or {}),
+                                           "certificate_inventory_error": "Agent returned an invalid certificate inventory"}
+                    else:
+                        row.metrics = {**(row.metrics or {}), "certificate_inventory_error":
+                                       str(payload.last_action.get("error") or "Certificate read failed")}
             if payload.config_version is not None:
                 row.applied_version = payload.config_version
                 # mark matching pending deployment as applied
@@ -169,13 +195,14 @@ class ClusterRegistry:
 
             # ── action result: clear pending action ──────────────────
             last_action = getattr(payload, "last_action", None)
-            if last_action and row.pending_action:
+            if (last_action and row.pending_action
+                    and last_action.get("type") == row.pending_action.get("type")):
                 # Clear the action now that agent has reported result
                 row.pending_action = None
 
             await db.commit()
 
-            behind = (
+            behind = bool(row.desired_config) and (
                 row.pending_version is not None
                 and (row.applied_version is None or row.applied_version < row.pending_version)
             )
@@ -261,14 +288,18 @@ class ClusterRegistry:
                     continue
                 row.version_counter += 1
                 version = row.version_counter
+                effective_files = {path: data for path, data in (row.desired_files or {}).items()
+                                   if data is not None}
+                effective_files.update(files or {})
                 row.desired_config = (content or "").rstrip("\n") + "\n"
-                row.desired_files = files
+                row.desired_files = effective_files
                 row.pending_version = version
                 dep_row = ClusterDeploymentRow(
                     id="dep_" + uuid.uuid4().hex[:10], node_id=nid, version=version,
                     config_hash=config_hash(content), status="pending",
                     created_at=_now(), findings_summary=summary,
                     config_content=content,
+                    config_files=effective_files,
                 )
                 db.add(dep_row)
                 result.deployments.append(_row_to_deployment(dep_row))
@@ -294,10 +325,17 @@ class ClusterRegistry:
             if len(history) < 2:
                 return None
             prev = history[1]
+            if prev.config_files is None:
+                raise ValueError("This deployment predates file snapshots; redeploy its config and files explicitly")
             content = prev.config_content
             row.version_counter += 1
             new_version = row.version_counter
             row.desired_config = (content or "").rstrip("\n") + "\n"
+            # Remove files introduced after the target snapshot, while leaving
+            # files never managed by this control plane alone.
+            removed = {path: None for path, data in (row.desired_files or {}).items()
+                       if data is not None and path not in prev.config_files}
+            row.desired_files = {**prev.config_files, **removed}
             row.pending_version = new_version
             dep_row = ClusterDeploymentRow(
                 id="dep_" + uuid.uuid4().hex[:10], node_id=node_id,
@@ -305,6 +343,7 @@ class ClusterRegistry:
                 status="pending", created_at=_now(),
                 message=f"rollback to config of version {prev.version}",
                 config_content=content,
+                config_files=prev.config_files,
             )
             db.add(dep_row)
             await db.commit()
@@ -313,13 +352,19 @@ class ClusterRegistry:
     async def set_action(self, node_id: str, action_type: str, params: dict) -> dict:
         """Queue an action for a node.  Delivered on its next heartbeat."""
         async with self._sf() as db:
-            row = await db.get(ClusterNodeRow, node_id)
+            row = (await db.execute(select(ClusterNodeRow).where(
+                ClusterNodeRow.id == node_id).with_for_update())).scalar_one_or_none()
             if row is None:
                 raise KeyError(node_id)
+            if action_type in {"config-get", "config-bundle", "cert-list"}:
+                if row.pending_action:
+                    raise ValueError("Another action is pending for this server. Wait for it to finish before reading.")
+                if _node_status(row.last_seen, self._offline_after) != "online":
+                    raise ValueError("Server agent is not online. Restore its connection before reading.")
             action = {"type": action_type, "params": params}
             row.pending_action = action
             await db.commit()
-            return action
+            return {**action, "after": (row.last_action_result or {}).get("_ts", 0)}
 
     async def set_deploy_status(self, node_id: str, status: str) -> None:
         async with self._sf() as db:

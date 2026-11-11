@@ -1,6 +1,7 @@
 import os
 import asyncio
 import subprocess
+import shlex
 from pathlib import Path
 from contextlib import asynccontextmanager
 
@@ -11,6 +12,7 @@ from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from starlette.responses import JSONResponse
+from starlette.requests import HTTPConnection
 
 from .parser.parser import parse_config
 from .parser.models import HaproxyConfig
@@ -60,9 +62,9 @@ async def lifespan(app: FastAPI):
         )
 
     _stats_addr = os.environ.get("HAPROXY_STATS_ADDR")
-    if _stats_addr and ":" not in _stats_addr:
+    if _stats_addr and not _stats_addr.startswith(("/", "unix@/")) and ":" not in _stats_addr:
         raise RuntimeError(
-            f"HAPROXY_STATS_ADDR must be host:port, got: {_stats_addr!r}"
+            f"HAPROXY_STATS_ADDR must be host:port or an absolute Unix socket path, got: {_stats_addr!r}"
         )
 
     # Initialise DB tables (dev/test helper; prod uses alembic upgrade head).
@@ -75,6 +77,10 @@ async def lifespan(app: FastAPI):
             existing = await db.get(PrincipalRow, "admin")
             if existing is None:
                 await principals.add_with_token("admin", "admin", _admin_key)
+
+    if not await principals.list() and not await principals.is_open():
+        raise RuntimeError("Set HG_ADMIN_KEY to bootstrap authentication; "
+                           "HG_ALLOW_ANONYMOUS=1 is only for local development.")
 
     # Start live metrics collector if stats addr is configured.
     stats_addr = os.environ.get("HAPROXY_STATS_ADDR")
@@ -93,11 +99,24 @@ async def lifespan(app: FastAPI):
         await close_db()
 
 
+async def protect_api(connection: HTTPConnection) -> None:
+    # WebSockets and agent heartbeats authenticate through their own tokens.
+    if connection.scope["type"] == "websocket":
+        return
+    route = connection.scope.get("route")
+    if getattr(route, "path", "") in {
+        "/", "/api/health", "/api/agent/script", "/api/agent/{node_id}/heartbeat",
+    }:
+        return
+    await current_principal(connection.headers.get("x-api-key"))
+
+
 app = FastAPI(
     title="HAProxy Guard API",
     version="0.1.0",
     description="Parse, analyze and manage HAProxy configurations.",
     lifespan=lifespan,
+    dependencies=[Depends(protect_api)],
 )
 
 app.state.limiter = limiter
@@ -123,7 +142,7 @@ class AnalysisResult(BaseModel):
 async def _ws_auth(token: str | None) -> authz.Principal | None:
     """Authenticate a WebSocket connection via query-param token.
 
-    Open mode (no principals configured) ⇒ anonymous admin.
+    Explicit development mode with no configured principals ⇒ anonymous admin.
     Enforcing mode ⇒ must provide a valid token.
     """
     if await principals.is_open():
@@ -134,7 +153,7 @@ async def _ws_auth(token: str | None) -> authz.Principal | None:
 
 
 async def current_principal(x_api_key: str | None = Header(default=None)) -> authz.Principal:
-    """Resolve the caller. Open mode (no principals configured) ⇒ anonymous admin."""
+    """Resolve the caller; anonymous admin requires explicit development opt-in."""
     if await principals.is_open():
         return authz.Principal(name="anonymous", role="admin")
     p = await principals.authenticate(x_api_key or "")
@@ -228,13 +247,15 @@ def fix_preview(body: FixInput) -> FixProposal:
 
 
 @app.post("/api/fix/apply", response_model=FixProposal)
-async def fix_apply(body: FixInput) -> FixProposal:
+async def fix_apply(body: FixInput, principal: authz.Principal = Depends(current_principal)) -> FixProposal:
     """Apply fixes and record a rollback point (returns version_id)."""
+    await require(principal, "operator", "fix.apply")
     return await fix_engine.apply(body.content, body.rule_ids, body.run_validation)
 
 
 @app.post("/api/fix/rollback")
-async def fix_rollback(body: RollbackInput) -> dict:
+async def fix_rollback(body: RollbackInput, principal: authz.Principal = Depends(current_principal)) -> dict:
+    await require(principal, "operator", "fix.rollback", body.version_id)
     try:
         version = await fix_engine.rollback(body.version_id)
     except KeyError:
@@ -304,6 +325,7 @@ class AssistantInput(BaseModel):
     logs: str | None = None
     use_llm: bool = True
     include_metrics: bool = True
+    node_id: str | None = None
 
 
 @app.get("/api/assistant/status")
@@ -312,8 +334,16 @@ def assistant_status() -> dict:
 
 
 @app.post("/api/assistant/analyze", response_model=ai.AssistantReport)
-def assistant_analyze(body: AssistantInput) -> ai.AssistantReport:
-    metrics = collector.latest if (body.include_metrics and collector) else None
+async def assistant_analyze(body: AssistantInput) -> ai.AssistantReport:
+    metrics = None
+    if body.node_id:
+        node = await registry.get(body.node_id)
+        if node is None:
+            raise HTTPException(status_code=404, detail="Unknown node")
+        if body.include_metrics and node.status == "online":
+            metrics = {"stats": node.metrics.get("stat", [])}
+    elif body.include_metrics and collector:
+        metrics = {"stats": (collector.latest or {}).get("rows", [])}
     return ai.analyze_deployment(
         body.content, logs_text=body.logs, metrics=metrics, use_llm=body.use_llm)
 
@@ -555,7 +585,7 @@ async def cluster_enroll(
     result = await registry.enroll(
         body.name, body.address, body.labels,
         ssh_host=body.ssh_host, ssh_user=body.ssh_user,
-        ssh_password=body.ssh_password, auto_deploy=body.auto_deploy, manage_mode=body.manage_mode,
+        auto_deploy=body.auto_deploy, manage_mode=body.manage_mode,
     )
     if body.auto_deploy and body.ssh_host:
         if body.ssh_host in ("localhost", "127.0.0.1", "::1"):
@@ -572,13 +602,11 @@ async def _ssh_deploy(node_id: str, host: str, user: str,
                        password: str, token: str, manage_mode: str = "auto") -> None:
     """Deploy agent + HAProxy to remote node via SSH."""
     await registry.set_deploy_status(node_id, "deploying")
-    guard_url = os.environ.get("GUARD_PUBLIC_URL", "http://localhost:7000")
-    env = {"SSHPASS": password}
+    guard_url = os.environ.get("GUARD_PUBLIC_URL", "http://localhost:8080")
+    env = {**os.environ, "SSHPASS": password}
 
-    bootstrap = f'''#!/usr/bin/env bash
-set -e
-echo "$SUDO_PASS" | sudo -S bash -c '
-set -e
+    root_script = f'''set -e
+umask 077
 mkdir -p /opt/haproxy-guard/certs
 curl -sSf "{guard_url}/api/agent/script" -o /opt/haproxy-guard/haproxy_guard_agent.py
 
@@ -649,15 +677,17 @@ UNIT
 systemctl daemon-reload
 systemctl enable haproxy-guard-agent
 systemctl restart haproxy-guard-agent
-'
-echo "DEPLOY_OK"
 '''
+    bootstrap = ("#!/usr/bin/env bash\nset -e\n"
+                 f"SUDO_PASS={shlex.quote(password)}\n"
+                 'printf "%s\\n" "$SUDO_PASS" | sudo -S bash -c '
+                 + shlex.quote(root_script) + '\necho "DEPLOY_OK"\n')
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            "sshpass", "-e", "ssh", "-o", "StrictHostKeyChecking=no",
-            "-o", "ConnectTimeout=10", f"{user}@{host}",
-            f"SUDO_PASS='{password}' bash -s",
+            "sshpass", "-e", "ssh", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=10", "--", f"{user}@{host}",
+            "bash -s",
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -764,7 +794,10 @@ async def cluster_rollback(
     await require(principal, "operator", "cluster.rollback", node_id)
     if await registry.get(node_id) is None:
         raise HTTPException(status_code=404, detail="Unknown node")
-    dep = await registry.rollback(node_id)
+    try:
+        dep = await registry.rollback(node_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     if dep is None:
         raise HTTPException(status_code=409, detail="No previous version to roll back to")
     return dep
@@ -782,6 +815,8 @@ async def cluster_node_action(
         return await registry.set_action(node_id, body.type, body.params)
     except KeyError:
         raise HTTPException(status_code=404, detail="Unknown node")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 # --- Multi-node cluster: agent plane ------------------------------------

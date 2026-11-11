@@ -12,7 +12,7 @@ COPY backend/pyproject.toml ./
 COPY backend/app ./app
 COPY backend/alembic.ini ./
 COPY backend/alembic ./alembic
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir '.[ai]'
 
 EXPOSE 8000
 

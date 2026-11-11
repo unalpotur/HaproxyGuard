@@ -100,6 +100,46 @@ async def test_rollback_without_history(db, session_factory):
     assert await reg.rollback(nid) is None  # nothing deployed yet
 
 
+async def test_rollback_restores_file_snapshot_including_same_config(db, session_factory):
+    reg = ClusterRegistry(session_factory)
+    nid = (await reg.enroll("edge", "edge.test", {})).node.id
+    first = {"/etc/haproxy/site.pem": "Zmlyc3Q=", "/etc/haproxy/app.map": "QQ=="}
+    second = {"/etc/haproxy/site.pem": "c2Vjb25k", "/etc/haproxy/app.map": "Qg=="}
+    await reg.deploy(CFG, [nid], None, False, first)
+    await reg.deploy(CFG, [nid], None, False, second)
+    await reg.rollback(nid)
+    reply = await reg.heartbeat(nid, HeartbeatInput())
+    assert reply.desired_config == CFG
+    assert reply.desired_files == first
+
+
+async def test_rollback_removes_new_files_and_deploy_carries_unchanged_files(db, session_factory):
+    reg = ClusterRegistry(session_factory)
+    nid = (await reg.enroll("edge", "edge.test", {})).node.id
+    await reg.deploy(CFG, [nid], None, False, {"/etc/haproxy/old.pem": "QQ=="})
+    await reg.deploy(CFG2, [nid], None, False, {"/etc/haproxy/new.pem": "Qg=="})
+    reply = await reg.heartbeat(nid, HeartbeatInput())
+    assert reply.desired_files == {"/etc/haproxy/old.pem": "QQ==", "/etc/haproxy/new.pem": "Qg=="}
+    await reg.rollback(nid)
+    reply = await reg.heartbeat(nid, HeartbeatInput())
+    assert reply.desired_files == {"/etc/haproxy/old.pem": "QQ==", "/etc/haproxy/new.pem": None}
+
+
+async def test_legacy_rollback_without_file_snapshot_is_rejected(db, session_factory):
+    import pytest
+    from sqlalchemy import update
+    from app.orm import ClusterDeploymentRow
+    reg = ClusterRegistry(session_factory)
+    nid = (await reg.enroll("edge", "edge.test", {})).node.id
+    await reg.deploy(CFG, [nid], None, False)
+    await reg.deploy(CFG2, [nid], None, False)
+    async with session_factory() as session:
+        await session.execute(update(ClusterDeploymentRow).where(ClusterDeploymentRow.version == 1).values(config_files=None))
+        await session.commit()
+    with pytest.raises(ValueError, match="predates file snapshots"):
+        await reg.rollback(nid)
+
+
 async def test_overview_counts_and_drift(db, session_factory):
     reg = ClusterRegistry(session_factory)
     a = (await reg.enroll("a", "10.0.0.1", {})).node.id

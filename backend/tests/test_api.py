@@ -6,6 +6,7 @@ from app.main import app
 
 @pytest_asyncio.fixture
 async def client(db, session_factory, monkeypatch):
+    monkeypatch.setenv("HG_ALLOW_ANONYMOUS", "1")
     import app.main as main_mod
     monkeypatch.setattr(main_mod.registry, "_sf", session_factory)
     monkeypatch.setattr(main_mod.channels, "_sf", session_factory)

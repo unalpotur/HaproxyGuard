@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
-  scanSsl, analyzeCert,
-  type SslReport, type CertificateInfo, type CipherAssessment,
+  scanSsl, analyzeCert, readNodeAction,
+  type SslReport, type CertificateInfo, type CipherAssessment, type ClusterNode, type NodeCert,
 } from './api'
 
 const EXPIRY_COLOR: Record<string, string> = {
@@ -41,12 +41,19 @@ function CipherRow({ a }: { a: CipherAssessment }) {
   )
 }
 
-export default function SslPanel({ config, onManageCertificates }: { config: string; onManageCertificates?: () => void }) {
+export default function SslPanel({ config, node, scopeLabel, readServerFiles = false, onManageCertificates }: {
+  config: string; node?: ClusterNode; scopeLabel: string; readServerFiles?: boolean; onManageCertificates?: () => void
+}) {
   const [report, setReport] = useState<SslReport | null>(null)
   const [pem, setPem] = useState('')
   const [pemCerts, setPemCerts] = useState<CertificateInfo[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [serverCerts, setServerCerts] = useState<NodeCert[] | null>(null)
+  const pending = useRef<AbortController | null>(null)
+  useEffect(() => () => pending.current?.abort(), [])
+  const inventory = node?.metrics.certificates
+  const certificates = serverCerts ?? (Array.isArray(inventory) ? inventory as NodeCert[] : null)
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true); setError(null)
@@ -54,17 +61,41 @@ export default function SslPanel({ config, onManageCertificates }: { config: str
     finally { setBusy(false) }
   }
 
-  const scan = () => run(async () => setReport(await scanSsl(config, true)))
+  const refreshCertificates = async () => {
+    if (!node) return
+    const controller = new AbortController()
+    pending.current?.abort(); pending.current = controller
+    const certs = JSON.parse(await readNodeAction(node.id, 'cert-list', controller.signal)) as NodeCert[]
+    if (!Array.isArray(certs)) throw new Error('Server returned an invalid certificate inventory')
+    setServerCerts(certs)
+  }
+  const scan = () => run(async () => {
+    setReport(await scanSsl(config, readServerFiles))
+    if (node) await refreshCertificates()
+  })
   const checkPem = () => run(async () => setPemCerts(await analyzeCert(pem)))
 
   return (
     <div className="ssl-panel">
-      <div className="section-intro"><div><h2>Certificate inspection</h2><p>Read certificate expiry, issuer and TLS configuration from the current config or a PEM bundle.</p></div></div>
-      <div className="capability-note"><div><strong>Need to renew a certificate?</strong><p>Open a host in Cluster to request or renew a Let’s Encrypt certificate. The host needs Certbot and a working ACME challenge route. Renewal is started manually.</p>{onManageCertificates && <button onClick={onManageCertificates}>Manage host certificates →</button>}</div></div>
+      <div className="section-intro"><div><h2>Certificates · {scopeLabel}</h2><p>{node ? 'Certificate metadata comes from this server’s agent. TLS grades use its current working configuration.' : readServerFiles ? 'Inspect certificate files on the control plane host and its working configuration.' : 'Inspect the working configuration or paste a PEM. Select a server for its certificate inventory.'}</p></div></div>
+      {onManageCertificates && <div className="capability-note"><div><strong>Manage {scopeLabel} certificates</strong><p>Request or renew certificates on this server from its Cluster certificate panel.</p><button onClick={onManageCertificates}>Manage host certificates →</button></div></div>}
       <div className="ssl-actions">
-        <button onClick={scan} disabled={busy}>Scan config certificates</button>
+        <button onClick={scan} disabled={busy || !config.trim() || (node && node.status !== 'online')}>{busy ? 'Reading certificates…' : 'Scan config certificates'}</button>
+        {node && <button onClick={() => run(refreshCertificates)} disabled={busy || node.status !== 'online'}>Refresh server certificates</button>}
       </div>
       {error && <p className="error">{error}</p>}
+      {node && <section aria-label="Selected server certificates">
+        <h3>{node.name} · certificate inventory</h3>
+        {typeof node.metrics.certificate_inventory_error === 'string' && <p className="cert-issue">{node.metrics.certificate_inventory_error}</p>}
+        {node.status !== 'online' && <p className="cert-issue">Agent unavailable. Showing last reported inventory.</p>}
+        {certificates === null ? <p className="empty">No certificate inventory received. Refresh server certificates to read it from this agent.</p>
+          : certificates.length === 0 ? <p className="empty">No certificates reported by this server.</p>
+          : certificates.map((cert, i) => <div className="cert-card" key={`${cert.path}-${i}`}>
+            <div className="cert-head"><strong>{cert.subject_cn || '(no CN)'}</strong><span>{cert.days_remaining == null ? 'Expiry unavailable' : `${cert.days_remaining} days remaining`}</span></div>
+            <code>{cert.path}</code><small>Issuer: {cert.issuer_cn || '—'}</small><small>Valid until: {cert.not_after || '—'}</small>
+            {cert.sans?.length > 0 && <small>SAN: {cert.sans.join(', ')}</small>}
+          </div>)}
+      </section>}
 
       {report && (
         <>
@@ -82,8 +113,9 @@ export default function SslPanel({ config, onManageCertificates }: { config: str
           {report.ciphers.length === 0 && <p className="empty">No SSL binds.</p>}
           {report.ciphers.map((a, i) => <CipherRow key={i} a={a} />)}
 
-          <h4>Certificates</h4>
-          {report.certificates.length === 0 && <p className="empty">No certificate references.</p>}
+          <h4>Certificate references in working configuration</h4>
+          {report.references.length === 0 && <p className="empty">No certificate references.</p>}
+          {!readServerFiles && report.references.map((ref, i) => <p key={`${ref.path}-${i}`}><code>{ref.path}</code> <small>{ref.kind} · {ref.section}</small></p>)}
           {report.certificates.map((e, i) => (
             <div key={i} className="cert-entry">
               <code>{e.reference.path}</code> <em>({e.reference.kind} · {e.reference.section})</em>

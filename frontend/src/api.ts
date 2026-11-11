@@ -323,13 +323,19 @@ function authHeaders(extra: Record<string, string> = {}): Record<string, string>
   return key ? { ...extra, 'X-API-Key': key } : { ...extra }
 }
 
-async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(path, { headers: authHeaders() })
-  if (!res.ok) throw new Error(`${path} failed: ${res.status}`)
+async function responseError(res: Response, path: string): Promise<Error> {
+  let detail: unknown
+  try { detail = (await res.json()).detail } catch { /* Response may not be JSON. */ }
+  return new Error(typeof detail === 'string' ? detail : `${path} failed: ${res.status}`)
+}
+
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(path, { headers: authHeaders(), signal })
+  if (!res.ok) throw await responseError(res, path)
   return res.json()
 }
 
-async function postJson<T>(path: string, body: unknown): Promise<T> {
+async function postJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   const key = getApiKey()
   if (key) headers['X-API-Key'] = key
@@ -337,15 +343,16 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    signal,
   })
-  if (!res.ok) throw new Error(`${path} failed: ${res.status}`)
+  if (!res.ok) throw await responseError(res, path)
   return res.json()
 }
 
 const post = <T>(path: string, content: string) => postJson<T>(path, { content })
 
 export const loadLocalConfig = async (): Promise<{ path: string; content: string }> => {
-  const res = await fetch('/api/local-config')
+  const res = await fetch('/api/local-config', { headers: authHeaders() })
   if (!res.ok) throw new Error(`No server config (HTTP ${res.status})`)
   return res.json()
 }
@@ -371,7 +378,7 @@ export const analyzeCert = (pem: string) =>
   postJson<CertificateInfo[]>('/api/ssl/analyze-cert', { pem })
 
 export const fetchSecurityCatalog = async (): Promise<SecurityCatalog> => {
-  const res = await fetch('/api/security/catalog')
+  const res = await fetch('/api/security/catalog', { headers: authHeaders() })
   if (!res.ok) throw new Error(`/api/security/catalog failed: ${res.status}`)
   return res.json()
 }
@@ -383,24 +390,26 @@ export const securityPosture = (content: string) =>
   postJson<SecurityPosture>('/api/security/posture', { content })
 
 export const assistantStatus = async (): Promise<{ llm_available: boolean }> => {
-  const res = await fetch('/api/assistant/status')
+  const res = await fetch('/api/assistant/status', { headers: authHeaders() })
   if (!res.ok) throw new Error(`/api/assistant/status failed: ${res.status}`)
   return res.json()
 }
 
-export const assistantAnalyze = (content: string, logs: string, use_llm: boolean) =>
+export const assistantAnalyze = (content: string, logs: string, use_llm: boolean,
+  scope?: { nodeId?: string; includeMetrics: boolean }) =>
   postJson<AssistantReport>('/api/assistant/analyze', {
     content, logs: logs || null, use_llm,
+    node_id: scope?.nodeId ?? null, include_metrics: scope?.includeMetrics ?? false,
   })
 
 export const clusterNodes = async (): Promise<ClusterNode[]> => {
-  const res = await fetch('/api/cluster/nodes')
+  const res = await fetch('/api/cluster/nodes', { headers: authHeaders() })
   if (!res.ok) throw new Error(`/api/cluster/nodes failed: ${res.status}`)
   return res.json()
 }
 
 export const clusterOverview = async (): Promise<ClusterOverview> => {
-  const res = await fetch('/api/cluster/overview')
+  const res = await fetch('/api/cluster/overview', { headers: authHeaders() })
   if (!res.ok) throw new Error(`/api/cluster/overview failed: ${res.status}`)
   return res.json()
 }
@@ -473,6 +482,50 @@ export const agentHeartbeat = (nodeId: string, token: string, body: unknown) =>
 
 export const nodeAction = (nodeId: string, actionType: string, params: Record<string, unknown> = {}) =>
   postJson<{ type: string; params: Record<string, unknown> }>(`/api/cluster/nodes/${nodeId}/action`, { type: actionType, params })
+
+/** Read-only agent operations; never fall back to the control plane's files. */
+const nodeReadQueue = new Map<string, Promise<string>>()
+
+export function readNodeAction(nodeId: string, type: 'config-bundle' | 'cert-list', signal?: AbortSignal): Promise<string> {
+  const previous = nodeReadQueue.get(nodeId) ?? Promise.resolve('')
+  const current = previous.catch(() => '').then(() => performNodeRead(nodeId, type, signal))
+  nodeReadQueue.set(nodeId, current)
+  const cleanup = () => { if (nodeReadQueue.get(nodeId) === current) nodeReadQueue.delete(nodeId) }
+  void current.then(cleanup, cleanup)
+  return current
+}
+
+async function performNodeRead(nodeId: string, type: 'config-bundle' | 'cert-list', signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted()
+  const path = `/api/cluster/nodes/${encodeURIComponent(nodeId)}`
+  const queued = await postJson<{ after: number }>(`${path}/action`, { type, params: {} }, signal)
+  const deadline = Date.now() + 75_000
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    const node = await getJson<ClusterNode>(path, signal)
+    const result = node.last_action_result
+    if (result?.type === type && Number(result._ts ?? 0) > queued.after) {
+      if (!result.ok) throw new Error(String(result.error || `Server could not complete ${type}`))
+      if (typeof result.output !== 'string') throw new Error('Server returned an invalid read result')
+      return result.output
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000))
+  }
+  throw new Error('Server did not respond within 75 seconds. Check the agent connection and try again.')
+}
+
+export function decodeBase64Text(value: string): string {
+  return new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(value), c => c.charCodeAt(0)))
+}
+
+export interface ConfigBundle { content: string; files: Record<string, string> }
+
+export async function loadNodeConfig(nodeId: string, signal?: AbortSignal): Promise<ConfigBundle> {
+  const bundle = JSON.parse(decodeBase64Text(await readNodeAction(nodeId, 'config-bundle', signal))) as
+    { config: string; files?: Record<string, string> }
+  if (typeof bundle.config !== 'string') throw new Error('Server returned an invalid config bundle')
+  return { content: decodeBase64Text(bundle.config), files: bundle.files ?? {} }
+}
 
 export interface NodeCert {
   path: string

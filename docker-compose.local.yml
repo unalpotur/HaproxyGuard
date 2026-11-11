@@ -1,0 +1,14 @@
+# Local workstation override. COMPOSE_FILE in .env selects this automatically.
+# Isolate production HAProxy from the workstation's existing 80/443 listeners.
+services:
+  api:
+    volumes:
+      - /var/lib/haproxy:/var/lib/haproxy:ro
+  haproxy-prod:
+    network_mode: !reset null
+    networks:
+      - default
+    ports:
+      - "${HG_HAPROXY_HTTP:-18785}:80"
+      - "${HG_HAPROXY_HTTPS:-18786}:443"
+      - "127.0.0.1:${HG_HAPROXY_STATS:-18787}:9999"

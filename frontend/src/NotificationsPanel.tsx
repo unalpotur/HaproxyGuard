@@ -1,4 +1,4 @@
-﻿import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   alertsEvaluate, alertsDispatch, alertChannels, addAlertChannel, removeAlertChannel, whoami,
   monitoringSettings, saveMonitoringSettings, monitoringStatus, monitoringIncidents,
@@ -25,7 +25,7 @@ const localDateTime = (date: Date) => {
   return local.toISOString().slice(0, 16)
 }
 
-export default function NotificationsPanel({ config, logs }: { config: string; logs?: string }) {
+export default function NotificationsPanel({ config, logs, readServerFiles = false }: { config: string; logs?: string; readServerFiles?: boolean }) {
   const [view, setView] = useState<View>('Incidents')
   const [principal, setPrincipal] = useState<Principal | null>(null)
   const [settings, setSettings] = useState<MonitoringSettings | null>(null)
@@ -161,11 +161,11 @@ export default function NotificationsPanel({ config, logs }: { config: string; l
   })
   const evaluate = () => perform('evaluate', async () => {
     setDispatch(null)
-    setAlerts(await alertsEvaluate(config, logs ?? '', { readCerts, certExpiryDays }))
+    setAlerts(await alertsEvaluate(config, logs ?? '', { readCerts: readServerFiles && readCerts, certExpiryDays }))
     setEvaluatedAt(new Date())
   })
   const send = () => perform('send', async () => {
-    const result = await alertsDispatch(config, logs ?? '', { readCerts, certExpiryDays })
+    const result = await alertsDispatch(config, logs ?? '', { readCerts: readServerFiles && readCerts, certExpiryDays })
     setDispatch(result); setAlerts(result.alerts); setEvaluatedAt(new Date())
   })
   const changeSetting = <K extends keyof MonitoringSettings,>(key: K, value: MonitoringSettings[K]) =>
@@ -246,8 +246,8 @@ export default function NotificationsPanel({ config, logs }: { config: string; l
 
     {view === 'Manual evaluation' && <section aria-labelledby="manual-heading">
       <div className="section-intro"><div><h2 id="manual-heading">Evaluate a working configuration</h2><p>Check the current editor config and optional access logs without changing background monitoring settings.</p></div><span className="manual-badge">On demand</span></div>
-      <div className="evaluation-settings"><label className="scan-toggle"><input type="checkbox" checked={readCerts} onChange={e => setReadCerts(e.target.checked)} />Read certificate files on the API host</label><label className="expiry-threshold">Expiry warning<input aria-label="Certificate expiry warning in days" type="number" min={1} max={365} value={certExpiryDays} onChange={e => setCertExpiryDays(Math.max(1, Math.min(365, Number(e.target.value) || 1)))} />days</label><p>Expiry checks require readable certificate files on the API host. Remote host certificates are collected by the agent.</p></div>
-      <div className="notification-actions"><button onClick={() => void evaluate()} disabled={busy !== null}>{busy === 'evaluate' ? 'Evaluating…' : 'Evaluate alerts'}</button><button className="primary" onClick={() => void send()} disabled={!canOperate || busy !== null || !channels?.length}>{busy === 'send' ? 'Sending…' : 'Evaluate & notify'}</button></div>
+      <div className="evaluation-settings"><label className="scan-toggle"><input type="checkbox" checked={readServerFiles && readCerts} disabled={!readServerFiles} onChange={e => setReadCerts(e.target.checked)} />Read certificate files on the API host</label><label className="expiry-threshold">Expiry warning<input aria-label="Certificate expiry warning in days" type="number" min={1} max={365} value={certExpiryDays} onChange={e => setCertExpiryDays(Math.max(1, Math.min(365, Number(e.target.value) || 1)))} />days</label><p>Expiry checks require readable certificate files on the API host. Remote host certificates are collected by the agent.</p></div>
+      <div className="notification-actions"><button onClick={() => void evaluate()} disabled={busy !== null || !config.trim()}>{busy === 'evaluate' ? 'Evaluating…' : 'Evaluate alerts'}</button><button className="primary" onClick={() => void send()} disabled={!canOperate || busy !== null || !channels?.length || !config.trim()}>{busy === 'send' ? 'Sending…' : 'Evaluate & notify'}</button></div>
       {dispatch && <div className="dispatch-results" aria-live="polite">{dispatch.results.map(result => <p key={result.channel_id} className={result.ok ? 'ok' : 'fail'}><strong>{result.name}</strong> · {result.ok ? `${result.sent} alert(s) sent` : 'Delivery failed'}<small>{result.message}</small></p>)}</div>}
       {alerts !== null && <section className="evaluated-alerts"><div className="panel-section-head"><h2>Evaluation results · {alerts.length}</h2><span>{evaluatedAt?.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span></div>{alerts.length === 0 ? <p className="empty-block">No alerts were found in this evaluation. This is a snapshot of the checked inputs.</p> : alerts.map((alert, i) => <div className="evaluated-alert" key={`${alert.title}-${i}`}><div><span style={{ color: SEV_COLOR[alert.severity] }}>{alert.severity}</span><span>{alert.source}</span></div><strong>{alert.title}</strong><p>{alert.detail}</p></div>)}</section>}
     </section>}

@@ -26,7 +26,9 @@ function CauseRow({ c }: { c: RootCause }) {
   )
 }
 
-export default function AssistantPanel({ config }: { config: string }) {
+export default function AssistantPanel({ config, nodeId, includeMetrics = false, scopeLabel }: {
+  config: string; nodeId?: string; includeMetrics?: boolean; scopeLabel: string
+}) {
   const [logs, setLogs] = useState('')
   const [useLlm, setUseLlm] = useState(false)
   const [llmAvailable, setLlmAvailable] = useState(false)
@@ -41,7 +43,7 @@ export default function AssistantPanel({ config }: { config: string }) {
 
   const run = async () => {
     setBusy(true); setError(null)
-    try { setReport(await assistantAnalyze(config, logs, useLlm && llmAvailable)) }
+    try { setReport(await assistantAnalyze(config, logs, useLlm && llmAvailable, { nodeId, includeMetrics })) }
     catch (e) { setError(e instanceof Error ? e.message : String(e)) }
     finally { setBusy(false) }
   }
@@ -49,6 +51,7 @@ export default function AssistantPanel({ config }: { config: string }) {
   return (
     <div className="assistant-panel">
       <p className="assistant-intro">
+        <strong>{scopeLabel}</strong> · {' '}
         Diagnoses the deployment from its config, security &amp; TLS posture, and
         (optionally) access logs — producing a risk score, root causes and fixes.
       </p>
@@ -58,7 +61,7 @@ export default function AssistantPanel({ config }: { config: string }) {
         placeholder="Optional: paste HAProxy access logs (option httplog) for error-rate analysis…"
       />
       <div className="assistant-actions">
-        <button onClick={run} disabled={busy}>{busy ? 'Analyzing…' : 'Diagnose'}</button>
+        <button onClick={run} disabled={busy || !config.trim()}>{busy ? 'Analyzing…' : 'Diagnose'}</button>
         <label className={llmAvailable ? '' : 'disabled'} title={
           llmAvailable ? 'Use Claude for a written analysis'
             : 'Set ANTHROPIC_API_KEY on the server to enable'}>

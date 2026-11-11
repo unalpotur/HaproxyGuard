@@ -8,7 +8,8 @@ async def test_role_ordering():
     assert not has_at_least("operator", "admin")
 
 
-async def test_registry_open_until_a_principal_is_added(db, session_factory):
+async def test_registry_open_until_a_principal_is_added(db, session_factory, monkeypatch):
+    monkeypatch.setenv("HG_ALLOW_ANONYMOUS", "1")
     reg = PrincipalRegistry(session_factory)
     assert await reg.is_open() is True
     await reg.add("alice", "admin")
@@ -26,13 +27,19 @@ async def test_token_auth_and_hash_storage(db, session_factory):
     assert await reg.authenticate("wrong") is None
 
 
-async def test_add_with_explicit_token_and_remove(db, session_factory):
+async def test_add_with_explicit_token_and_remove(db, session_factory, monkeypatch):
+    monkeypatch.delenv("HG_ALLOW_ANONYMOUS", raising=False)
     reg = PrincipalRegistry(session_factory)
     await reg.add_with_token("admin", "admin", "secret-key")
     assert (await reg.authenticate("secret-key")).role == "admin"
     assert await reg.remove("admin") is True
     assert await reg.authenticate("secret-key") is None
-    assert await reg.is_open() is True
+    assert await reg.is_open() is False
+
+
+async def test_empty_registry_is_closed_by_default(db, session_factory, monkeypatch):
+    monkeypatch.delenv("HG_ALLOW_ANONYMOUS", raising=False)
+    assert await PrincipalRegistry(session_factory).is_open() is False
 
 
 async def test_unknown_role_rejected(db, session_factory):

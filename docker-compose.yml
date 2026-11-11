@@ -26,10 +26,12 @@ services:
     volumes:
       - /etc/haproxy:/etc/haproxy:ro
       - ./scripts:/opt/haproxy-guard/scripts:ro
+      - ./docker/ssh_known_hosts:/etc/ssh/ssh_known_hosts:ro
     environment:
       DATABASE_URL: "postgresql+asyncpg://guard:${HG_DB_PASSWORD:-guard}@db:5432/haproxyguard"
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       HG_ADMIN_KEY: ${HG_ADMIN_KEY:-}
+      HG_ALLOW_ANONYMOUS: ${HG_ALLOW_ANONYMOUS:-0}
       HG_SMTP_HOST: ${HG_SMTP_HOST:-}
       HG_SMTP_PORT: ${HG_SMTP_PORT:-587}
       HG_SMTP_USERNAME: ${HG_SMTP_USERNAME:-}
@@ -73,8 +75,8 @@ services:
     volumes:
       - ./docker/dev-haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     ports:
-      - "18080:8080"
-      - "9999:9999"
+      - "${HG_DEV_HTTP_PORT:-18080}:8080"
+      - "${HG_DEV_STATS_PORT:-9999}:9999"
     depends_on: [echo1, echo2]
 
   echo1:

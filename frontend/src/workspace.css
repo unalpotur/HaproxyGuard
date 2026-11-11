@@ -86,6 +86,20 @@ button.credential-button { min-height: 32px; background: transparent; border-col
 .page-heading p { font-size: 13px; color: var(--muted); margin: 0; }
 .page-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .page-actions button { font-size: 11px; padding: 7px 10px; }
+.server-context { display: flex; align-items: center; gap: 24px; padding: 16px 0; margin: -6px 0 24px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.server-selector { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); flex: 0 1 360px; min-width: 220px; }
+.server-context select { width: 100%; min-height: 44px; font-size: 13px; }
+.server-context-details { min-width: 0; display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+.server-context-details strong { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; color: var(--text); font-size: 14px; }
+.server-state { font-size: 12px; font-weight: 400; color: var(--muted); }
+.server-state.online { color: var(--green); }
+.server-state.offline, .server-list-error { color: var(--red); }
+.server-state.pending { color: var(--amber); }
+.server-context-details span { overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .server-context { align-items: stretch; flex-direction: column; gap: 12px; }
+  .server-selector { flex: auto; min-width: 0; }
+}
 .topology-summary { display: grid; grid-template-columns: 1fr 1fr 1fr 1.55fr; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); margin-bottom: 24px; padding: 18px 0; }
 .topology-summary > div { padding: 0 24px; border-right: 1px solid var(--border); }
 .topology-summary > div:first-child { padding-left: 0; }
@@ -353,4 +367,59 @@ button.credential-button { min-height: 32px; background: transparent; border-col
   .monitoring-form-footer > button { width: 100%; }
   .monitoring-confirm { justify-content: flex-start; }
   .monitoring-delivery-meta time { width: 100%; margin-left: 0; }
+}
+
+/* Certificate expiry: one server, dates first, neutral chrome and status on data. */
+.expiry-page { min-width: 0; }
+.expiry-page-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.expiry-page-heading h2 { font-size: 17px; font-weight: 500; letter-spacing: -.3px; margin: 0 0 6px; }
+.expiry-page-heading p { color: var(--muted); font-size: 13px; margin: 0; }
+.expiry-freshness { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 20px; color: var(--muted); margin: 12px 0 0; }
+.expiry-freshness small { font-size: 12px; }
+.expiry-freshness button { min-height: 40px; font-size: 12px; }
+.expiry-notice { color: var(--amber); font-size: 13px; margin: 14px 0; overflow-wrap: anywhere; }
+.expiry-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px; margin: 24px 0 14px; }
+.expiry-filters > div { flex: 1 1 240px; min-width: 0; }
+.expiry-filters > div:last-child { flex: 0 1 240px; }
+.expiry-filters label { color: var(--muted); font-size: 12px; }
+.expiry-filters input, .expiry-filters select { display: block; margin-top: 6px; width: 100%; min-height: 44px; font-size: 13px; }
+.expiry-result-count { font-size: 12px; color: var(--muted); margin: 0 0 12px; }
+.expiry-table-wrap { overflow-x: auto; max-width: 100%; border: 1px solid var(--border); border-radius: 6px; }
+.expiry-table { width: 100%; border-collapse: collapse; min-width: 850px; font-size: 13px; }
+.expiry-table caption { text-align: left; caption-side: bottom; padding: 12px 16px; color: var(--muted); font-size: 12px; white-space: normal; }
+.expiry-table :is(th,td) { text-align: left; vertical-align: top; padding: 14px 16px; border-bottom: 1px solid var(--border-soft); }
+.expiry-table th { color: var(--muted); font-size: 12px; font-weight: 400; }
+.expiry-table td:first-child { min-width: 220px; max-width: 340px; }
+.expiry-table td:first-child :is(strong,span,code) { display: block; overflow-wrap: anywhere; white-space: normal; }
+.expiry-table td:first-child span { margin: 4px 0; color: var(--muted); font-size: 12px; }
+.expiry-table td code { margin-top: 7px; color: var(--muted); font-size: 12px; }
+.expiry-table time { white-space: nowrap; }
+.expiry-status { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 12px; }
+.expiry-status > span { width: 6px; height: 6px; background: currentColor; border-radius: 50%; flex: none; }
+.expiry-negative, .expiry-expired, .expiry-critical { color: var(--red); }
+.expiry-caution, .expiry-warning { color: var(--amber); }
+.expiry-valid { color: var(--green); }
+.expiry-unknown { color: var(--muted); }
+.expiry-empty { padding: 26px 16px; color: var(--muted); font-size: 13px; border: 1px solid var(--border); border-radius: 6px; }
+.expiry-empty strong { color: var(--text); font-weight: 500; }
+.expiry-empty p { margin: 6px 0 0; }
+.expiry-overview .dash-card-head { justify-content: space-between; align-items: flex-start; }
+.expiry-overview .dash-card-head small { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+.expiry-overview .dash-card-head button { min-height: 40px; font-size: 12px; }
+.expiry-totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 18px 0; padding: 14px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.expiry-totals button { display: block; text-align: left; min-height: 64px; border: none; border-right: 1px solid var(--border); border-radius: 0; padding: 0 18px; background: transparent; }
+.expiry-totals button:first-child { padding-left: 0; }
+.expiry-totals button:last-child { border-right: 0; }
+.expiry-totals button:hover { background: var(--surface-2); }
+.expiry-totals span { display: block; font-size: 12px; color: var(--muted); font-weight: 400; }
+.expiry-totals strong { display: block; font-size: 25px; font-weight: 500; margin-top: 5px; }
+.expiry-next { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; }
+.expiry-next > span, .expiry-next small { color: var(--muted); }
+.expiry-next strong { min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
+@media (max-width: 640px) {
+  .expiry-filters { gap: 12px; margin-top: 18px; }
+  .expiry-filters > div, .expiry-filters > div:last-child { flex: 1 1 100%; }
+  .expiry-overview .dash-card-head { gap: 10px; }
+  .expiry-totals button { padding: 0 10px; }
+  .expiry-totals span { font-size: 12px; min-height: 36px; }
 }

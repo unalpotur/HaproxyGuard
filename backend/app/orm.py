@@ -170,7 +170,6 @@ class ClusterNodeRow(Base):
     pending_action: Mapped[dict | None] = mapped_column(_JSON, nullable=True)
     ssh_host: Mapped[str | None] = mapped_column(String(256), nullable=True)
     ssh_user: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    ssh_password: Mapped[str | None] = mapped_column(String(512), nullable=True)
     deploy_status: Mapped[str] = mapped_column(String(32), default="pending")
     service_status: Mapped[str] = mapped_column(String(32), default="unknown")
     last_action_result: Mapped[dict | None] = mapped_column(_JSON, nullable=True)
@@ -196,6 +195,8 @@ class ClusterDeploymentRow(Base):
     findings_summary: Mapped[dict] = mapped_column(_JSON, default=dict)
     # stored for rollback; None for failed deployments
     config_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # None denotes legacy history without a trustworthy file snapshot.
+    config_files: Mapped[dict | None] = mapped_column(_JSON, nullable=True)
 
     node: Mapped[ClusterNodeRow] = relationship(back_populates="deployments")
 

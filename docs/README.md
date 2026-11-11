@@ -84,7 +84,11 @@ See [`scripts/README.md`](../scripts/README.md) for agent setup.
   directives are preserved, not dropped.
 - **Rules as data**: analyzer rules are plain `@rule`-decorated functions;
   community contributions are a single file.
-- **Open-mode by default**: no RBAC until `HG_ADMIN_KEY` is set — then
-  enforcing mode kicks in and every endpoint requires a token.
+- **Authentication by default**: bootstrap with `HG_ADMIN_KEY`; anonymous local
+  development requires `HG_ALLOW_ANONYMOUS=1` and an empty principal registry.
+  Health/script endpoints are public; agent heartbeats use node bearer tokens.
+- **Deployment snapshots**: config and shipped auxiliary files are versioned
+  together. Rollback restores those files and removes later managed additions.
+  Legacy history without file snapshots must be explicitly redeployed.
 - **Real validation**: the Docker image bundles `haproxy` so `haproxy -c`
   validation runs with the actual binary, not a parser approximation.

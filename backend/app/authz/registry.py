@@ -1,13 +1,13 @@
 """DB-backed RBAC principal registry and audit log.
 
-RBAC is *advisory by default*: when no principals are configured the registry
-is "open" and every caller is treated as an admin. As soon as an admin key is
-configured the registry enforces roles. Tokens are stored only as salted hashes.
+Anonymous development access requires HG_ALLOW_ANONYMOUS=1 and an empty
+principal registry. Tokens are stored only as hashes.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import secrets
 from datetime import datetime, timezone
 
@@ -32,7 +32,9 @@ class PrincipalRegistry:
         self._sf = session_factory or AsyncSessionLocal
 
     async def is_open(self) -> bool:
-        """True when no principals configured (open/anonymous mode)."""
+        """Anonymous access is explicit and never overrides configured users."""
+        if os.environ.get("HG_ALLOW_ANONYMOUS", "").lower() not in {"1", "true"}:
+            return False
         async with self._sf() as db:
             count = await db.scalar(select(func.count()).select_from(PrincipalRow))
             return (count or 0) == 0

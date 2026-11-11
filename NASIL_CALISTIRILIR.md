@@ -3,6 +3,10 @@
 Debian / Ubuntu için [`.deb` paket kurulumunu](packaging/debian/README.md) kullanabilirsiniz.
 Ajan paketi systemd servisini kurar; yönetim sunucusu paketi Docker Compose mimarisini korur.
 
+Bu bilgisayar için çakışmasız portlar ve güncel yerel başlatma komutları:
+[Yerel kurulum](docs/LOCAL_SETUP.md). Buradaki `.env`, web için **18780**, API için
+**18781** kullanır. Aşağıdaki 8080/8000 adresleri genel kurulum varsayılanlarıdır.
+
 ## Ön Gereksinimler
 
 | Araç | Minimum Sürüm | Kontrol |
@@ -22,7 +26,7 @@ En kolay yol. Her şey tek komutla ayağa kalkar — PostgreSQL, API, nginx + Re
 # Proje dizinine git
 cd HaproxyGuard
 
-# Opsiyonel: Admin kullanıcısı oluşturmak için .env dosyası hazırla
+# İlk kurulum: Admin anahtarını .env dosyasına ekle (mevcut dosyayı koru)
 echo "HG_ADMIN_KEY=my-secret-admin-key" > .env
 
 # Tüm servisleri build et ve başlat (postgres + api + web)
@@ -58,8 +62,12 @@ echo "HG_ADMIN_KEY=my-secret-admin-key" > .env
 docker compose down && docker compose up --build -d
 ```
 
-Artık tüm API isteklerinde `X-API-Key: my-secret-admin-key` header'ı gerekir.
+API kimlik doğrulaması varsayılan olarak zorunludur; ilk açılış için admin anahtarı gerekir.
+Sağlık kontrolü ve ajan betiği indirme uçları herkese açıktır; ajan heartbeat'i node token kullanır.
+Diğer API isteklerinde `X-API-Key: my-secret-admin-key` header'ı gerekir.
 UI'da admin kullanıcısı ekleyip viewer/operator rolleri oluşturabilirsin.
+
+Anonim geliştirme yalnızca `HG_ALLOW_ANONYMOUS=1` açıkça ayarlanırsa ve kullanıcı yoksa mümkündür.
 
 ### AI Assistant Aktif Etmek
 

@@ -72,8 +72,7 @@ if [[ ! -f "$ENV_FILE" ]] || [[ ! -s "$ENV_FILE" ]]; then
 # ── Optional: AI Assistant ────────────────────────────────────────────
 # ANTHROPIC_API_KEY=sk-ant-...
 
-# ── Optional: RBAC Admin ──────────────────────────────────────────────
-# HG_ADMIN_KEY=your-secure-admin-key
+# ── Authentication (generated below if missing) ──────────────────────
 
 # ── Web UI / API port overrides ───────────────────────────────────────
 # HG_WEB_PORT=8080
@@ -83,6 +82,18 @@ EOF
 else
     ok ".env zaten mevcut: $ENV_FILE"
 fi
+
+# Populate missing credentials without printing or replacing existing keys.
+python3 - "$ENV_FILE" <<'PY'
+import importlib.util
+from pathlib import Path
+import sys
+root = Path(sys.argv[1]).resolve().parent
+spec = importlib.util.spec_from_file_location("init_config", root / "packaging/debian/init-config.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.initialize(Path(sys.argv[1]))
+PY
 
 # Load .env so HG_API_PORT / HG_WEB_PORT are available.
 set -a

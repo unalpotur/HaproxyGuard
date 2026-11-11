@@ -95,9 +95,14 @@ Deployment:
 
 ## Quick start (Docker)
 
+For this workstation's checked ports (UI **18780**, API **18781**), see
+[Local setup](docs/LOCAL_SETUP.md). Its `.env` selects a local HAProxy network override.
+
 The whole platform — API + web UI — runs with one command:
 
 ```bash
+cp .env.example .env  # first setup only; preserve any existing .env
+# Set HG_ADMIN_KEY to a strong secret in .env, then:
 docker compose up --build
 ```
 
@@ -110,7 +115,8 @@ Optional environment variables (a `.env` file next to `docker-compose.yml` works
 | Variable | Effect |
 |---|---|
 | `ANTHROPIC_API_KEY` | Enables the AI Assistant's written narrative (otherwise heuristic-only) |
-| `HG_ADMIN_KEY` | Bootstraps an admin principal and switches RBAC into enforcing mode |
+| `HG_ADMIN_KEY` | Required on first startup; bootstraps an admin principal |
+| `HG_ALLOW_ANONYMOUS=1` | Explicit local development mode when no users exist |
 | `HAPROXY_STATS_ADDR` | Runtime stats socket for the live Dashboard (e.g. `127.0.0.1:9999`) |
 | `HG_WEB_PORT` / `HG_API_PORT` | Override the host ports (default 8080 / 8000) |
 
@@ -141,6 +147,12 @@ HAPROXY_STATS_ADDR=127.0.0.1:9999 .venv/bin/uvicorn app.main:app   # from backen
 curl localhost:18080/        # generate some traffic
 ```
 The Dashboard tab streams `show stat` snapshots over `/api/ws/metrics`.
+
+API routes require `X-API-Key`; health and agent-script downloads are public,
+and agent heartbeats use their node bearer token. Configure `HG_ADMIN_KEY` for
+development too, or explicitly opt into `HG_ALLOW_ANONYMOUS=1` on a local machine.
+For SSH auto-deploy, put verified host keys in `docker/ssh_known_hosts` before
+starting the API. Unknown or changed SSH host keys are refused.
 
 ## License
 Apache 2.0
