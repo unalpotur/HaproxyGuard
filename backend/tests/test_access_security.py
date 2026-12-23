@@ -1,5 +1,4 @@
 import asyncio
-import shlex
 import subprocess
 from unittest.mock import AsyncMock
 
@@ -106,7 +105,7 @@ async def test_ssh_bootstrap_quotes_password_and_requires_known_host(client, mon
     launch = AsyncMock(return_value=process)
     monkeypatch.setattr(m.asyncio, "create_subprocess_exec", launch)
     monkeypatch.setattr(m.registry, "set_deploy_status", AsyncMock())
-    password = "quote' dollar$(printf injected) newline\nend"
+    password = "quote' dollar$(printf injected) bang! newline\nend"
     await m._ssh_deploy("test-node", "edge.test", "root", password, "node-token")
     args = launch.call_args.args
     assert "StrictHostKeyChecking=yes" in args
@@ -114,10 +113,47 @@ async def test_ssh_bootstrap_quotes_password_and_requires_known_host(client, mon
     assert all(password not in arg for arg in args)
     bootstrap = process.communicate.call_args.kwargs["input"]
     subprocess.run(["bash", "-n"], input=bootstrap, check=True)
-    assert ("SUDO_PASS=" + shlex.quote(password)).encode() in bootstrap
+    quoted_password = "'" + password.replace("'", "'\"'\"'") + "'"
+    assert ("SUDO_PASS=" + quoted_password).encode() in bootstrap
 
 
 @pytest.mark.parametrize("field,value", [("manage_mode", "$(bad)"), ("ssh_host", "-oProxyCommand=bad"), ("ssh_user", "root;bad")])
 async def test_invalid_ssh_inputs_rejected(client, field, value):
     response = await client.post("/api/cluster/nodes", json={"name": "edge", "address": "edge.test", field: value})
     assert response.status_code == 422
+
+
+async def test_ssh_only_enrollment_uses_host_as_name_and_address(client, monkeypatch, session_factory):
+    import app.main as m
+    install = AsyncMock()
+    monkeypatch.setattr(m, "_ssh_deploy", install)
+    response = await client.post("/api/cluster/nodes", json={
+        "ssh_host": "192.0.2.20", "ssh_user": "ubuntu", "auto_deploy": True,
+    })
+    assert response.status_code == 200
+    await asyncio.sleep(0)
+    node = response.json()["node"]
+    assert node["name"] == "192.0.2.20"
+    assert node["address"] == "192.0.2.20"
+    assert node["ssh_host"] == "192.0.2.20"
+    install.assert_awaited_once_with(node["id"], "192.0.2.20", "ubuntu", "", response.json()["token"], "auto")
+
+
+async def test_ssh_bootstrap_without_password_uses_key_auth(monkeypatch):
+    import app.main as m
+    process = AsyncMock()
+    process.returncode = 0
+    process.communicate.return_value = (b"DEPLOY_OK", b"")
+    launch = AsyncMock(return_value=process)
+    monkeypatch.setattr(m.asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(m.registry, "set_deploy_status", AsyncMock())
+    await m._ssh_deploy("test-node", "edge.test", "ubuntu", "", "node-token")
+    args = launch.call_args.args
+    assert args[0] == "ssh"
+    assert "sshpass" not in args
+    assert "BatchMode=yes" in args
+    assert "StrictHostKeyChecking=yes" in args
+    bootstrap = process.communicate.call_args.kwargs["input"]
+    assert b"sudo -n" in bootstrap
+    assert b"SUDO_PASS" not in bootstrap
+    subprocess.run(["bash", "-n"], input=bootstrap, check=True)

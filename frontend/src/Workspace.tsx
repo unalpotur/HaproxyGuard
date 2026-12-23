@@ -1,3 +1,6 @@
+import PanelTools from './PanelTools'
+import { translate } from './i18n'
+import { Fleet, GettingStarted } from './GettingStarted'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { clusterNodes, fetchAnalysis, fetchTopology, loadLocalConfig, loadNodeConfig,
   type AnalysisResult, type TopologyGraph, type ClusterNode } from './api'
@@ -37,7 +40,7 @@ backend api_servers
 `
 
 const SCREENS = [
-  { id: 'dashboard', label: 'Overview', title: 'Traffic overview', description: 'Cluster availability and HAProxy runtime metrics.', group: 'Observe', icon: 'activity' },
+  { id: 'dashboard', label: 'Overview', title: 'Server health', description: 'Cluster availability and HAProxy runtime metrics.', group: 'Observe', icon: 'activity' },
   { id: 'certificate-expiry', label: 'Certificate expiry', title: 'Certificate expiry', description: 'Track expiry dates and renewal deadlines for the selected server.', group: 'Observe', icon: 'lock' },
   { id: 'topology', label: 'Topology', title: 'Traffic topology', description: 'Follow each request from its frontend to its destination.', group: 'Observe', icon: 'flow' },
   { id: 'findings', label: 'Findings', title: 'Configuration findings', description: 'Review risks, preview changes and keep a rollback point.', group: 'Observe', icon: 'search' },
@@ -76,8 +79,10 @@ export function Icon({ name, size = 18 }: { name: string; size?: number }) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={PATHS[name] ?? PATHS.list} /></svg>
 }
 
-export default function Workspace() {
+export default function Workspace({ signOut }: { signOut?: () => void }) {
   const [target, setTarget] = useState(initialTarget)
+  const [setup, setSetup] = useState(() => !signOut && !localStorage.getItem('hg_setup_done') && !localStorage.getItem('hg_api_key'))
+  const [lastRefresh, setLastRefresh] = useState('')
   const [nodes, setNodes] = useState<ClusterNode[]>([])
   const [serverError, setServerError] = useState<string | null>(null)
   const [config, setConfig] = useState(() => initialTarget() === 'manual' ? SAMPLE : '')
@@ -91,12 +96,12 @@ export default function Workspace() {
   const [logs, setLogs] = useState('')
   const [graph, setGraph] = useState<TopologyGraph | null>(null)
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null)
-  const [tab, setTab] = useState<Tab>('topology')
+  const [tab, setTab] = useState<Tab>('dashboard')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<'analyze' | 'load' | null>(null)
   const [navOpen, setNavOpen] = useState(false)
-  const [editorOpen, setEditorOpen] = useState<Partial<Record<Tab, boolean>>>({ alerts: false })
-  const [source, setSource] = useState(() => initialTarget() === 'manual' ? 'Sample configuration' : 'Configuration not loaded')
+  const [editorOpen, setEditorOpen] = useState<Partial<Record<Tab, boolean>>>({ alerts: false, topology: false })
+  const [source, setSource] = useState(() => initialTarget() === 'manual' ? "Sample configuration" : "Configuration not loaded")
   const [analyzedConfig, setAnalyzedConfig] = useState<string | null>(null)
   const [updated, setUpdated] = useState<Date | null>(null)
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('hg_api_key') ?? '')
@@ -111,8 +116,8 @@ export default function Workspace() {
   const selectedNode = nodes.find(n => n.id === target)
   const certificateInventory = useCertificateInventory(selectedNode, tab === 'dashboard' || tab === 'certificate-expiry')
   const remote = target !== 'manual' && target !== 'control-plane'
-  const scopeLabel = target === 'manual' ? 'Manual working copy' : target === 'control-plane'
-    ? 'Control plane host' : selectedNode?.name ?? 'Unavailable server'
+  const scopeLabel = target === 'manual' ? translate("Manual working copy") : target === 'control-plane'
+    ? translate("Control plane host") : selectedNode?.name ?? 'Unavailable server'
   const canLoad = target === 'control-plane' || selectedNode?.status === 'online'
   const isGlobal = ['dashboard', 'certificate-expiry', 'cluster', 'audit', 'versions'].includes(tab)
   const showEditor = !isGlobal && (editorOpen[tab] ?? true)
@@ -120,17 +125,18 @@ export default function Workspace() {
   const counts = graph ? ['frontend', 'backend', 'server'].map(type => graph.nodes.filter(n => n.type === type).length) : null
 
   useEffect(() => {
+    if (setup) return
     let cancelled = false
     const refresh = async () => {
       try {
         const list = await clusterNodes()
-        if (!cancelled) { setNodes(list); setServerError(null) }
+        if (!cancelled) { setNodes(list); setLastRefresh(new Date().toLocaleTimeString()); setServerError(null) }
       } catch (e) { if (!cancelled) setServerError(e instanceof Error ? e.message : String(e)) }
     }
     void refresh()
     const timer = setInterval(() => void refresh(), 5000)
     return () => { cancelled = true; clearInterval(timer) }
-  }, [credentialRevision])
+  }, [credentialRevision, setup])
 
   useEffect(() => () => { loading.current?.abort() }, [])
 
@@ -188,7 +194,7 @@ export default function Workspace() {
         configVersion.current = text
         setBundleFiles(files)
         setConfig(text); setLoaded(true)
-        setSource(`Loaded from ${loadTarget === 'control-plane' ? 'control plane host' : nodes.find(n => n.id === loadTarget)?.name ?? loadTarget}`)
+        setSource(`Loaded from ${loadTarget === 'control-plane' ? translate("control plane host") : nodes.find(n => n.id === loadTarget)?.name ?? loadTarget}`)
       }
       const { g, a } = await analyze(text)
       if (id !== request.current) return
@@ -204,74 +210,102 @@ export default function Workspace() {
 
   return (
     <div className="guard-app" data-theme="dark">
-      <a className="skip-link" href="#workspace">Skip to workspace</a>
-      <aside ref={sidebar} className={`app-sidebar ${navOpen ? 'is-open' : ''}`} aria-label="Workspace navigation" onKeyDown={e => {
+      {setup && <GettingStarted currentKey={apiKey} save={key => {
+        localStorage.setItem('hg_api_key', key)
+        setApiKey(key); setCredentialRevision(n => n + 1)
+      }} finish={(destination, id) => {
+        localStorage.setItem('hg_setup_done', '1')
+        setSetup(false)
+        if (destination === 'sample') {
+          changeTarget('manual')
+          setEditorOpen(prev => ({ ...prev, topology: true }))
+          navigate('topology')
+        } else if (destination) {
+          if (id) changeTarget(id)
+          navigate(destination)
+        }
+      }} />}
+      <a className="skip-link" href="#workspace">{translate("Skip to workspace")}</a>
+      <aside ref={sidebar} className={`app-sidebar ${navOpen ? 'is-open' : ''}`} aria-label={translate("Workspace navigation")} onKeyDown={e => {
         if (e.key !== 'Tab' || !navOpen) return
         const buttons = Array.from(sidebar.current?.querySelectorAll<HTMLButtonElement>('button') ?? [])
         if (e.shiftKey && document.activeElement === buttons[0]) { e.preventDefault(); buttons.at(-1)?.focus() }
         if (!e.shiftKey && document.activeElement === buttons.at(-1)) { e.preventDefault(); buttons[0]?.focus() }
       }}>
-        <div className="brand"><svg viewBox="0 0 32 32" width="30" height="30" fill="none" aria-hidden="true"><path d="m16 2 11 4v9c0 7-11 15-11 15S5 22 5 15V6z" stroke="currentColor" strokeWidth="1.5" /><path d="M10 12h5v9m0-5h7m-7-4h7" stroke="currentColor" strokeWidth="1.5" /></svg><div><strong>HAProxy Guard</strong><span>Infrastructure console</span></div><button className="mobile-close icon-button" aria-label="Close navigation" onClick={() => setNavOpen(false)}><Icon name="close" /></button></div>
-        <div className="workspace-scope"><span className="scope-mark" /><div><strong>{scopeLabel}</strong><small>{selectedNode?.address ?? (target === 'manual' ? 'No server selected' : 'HAProxy workspace')}</small></div></div>
+        <div className="brand"><svg viewBox="0 0 32 32" width="30" height="30" fill="none" aria-hidden="true"><path d="m16 2 11 4v9c0 7-11 15-11 15S5 22 5 15V6z" stroke="currentColor" strokeWidth="1.5" /><path d="M10 12h5v9m0-5h7m-7-4h7" stroke="currentColor" strokeWidth="1.5" /></svg><div><strong>HAProxy Guard</strong><span>{translate("Infrastructure console")}</span></div><button className="mobile-close icon-button" aria-label={translate("Close navigation")} onClick={() => setNavOpen(false)}><Icon name="close" /></button></div>
+        <div className="workspace-scope"><span className="scope-mark" /><div><strong>{scopeLabel}</strong><small>{selectedNode?.address ?? (target === 'manual' ? translate("No server selected") : translate("HAProxy workspace"))}</small></div></div>
         <nav>
-          {['Observe', 'Manage', 'Protect'].map(group => <div className="nav-group" key={group}><p>{group}</p>{SCREENS.filter(s => s.group === group).map(s => <button key={s.id} onClick={() => navigate(s.id)} aria-current={tab === s.id ? 'page' : undefined}><Icon name={s.icon} /><span>{s.label}</span>{s.id === 'findings' && analysis && analysis.findings.length > 0 && <span className="nav-count">{analysis.findings.length}</span>}</button>)}</div>)}
+          {['Observe', 'Manage', 'Protect'].map(group => <div className="nav-group" key={group}><p>{translate(group)}</p>{SCREENS.filter(s => s.group === group).map(s => <button key={s.id} onClick={() => navigate(s.id)} aria-current={tab === s.id ? 'page' : undefined}><Icon name={s.icon} /><span>{translate(s.label)}</span>{s.id === 'findings' && analysis && analysis.findings.length > 0 && <span className="nav-count">{analysis.findings.length}</span>}</button>)}</div>)}
         </nav>
-        <div className="sidebar-foot"><span className="scope-mark" /><div><strong>Review before deploy</strong><small>Validate · apply · verify</small></div></div>
+        <PanelTools />
       </aside>
-      {navOpen && <button className="nav-scrim" aria-label="Close navigation" onClick={() => setNavOpen(false)} />}
+      {navOpen && <button className="nav-scrim" aria-label={translate("Close navigation")} onClick={() => setNavOpen(false)} />}
       <div className="app-content" inert={navOpen}>
         <header className="app-topbar">
-          <button ref={menuButton} className="mobile-menu icon-button" onClick={() => setNavOpen(!navOpen)} aria-expanded={navOpen} aria-label="Open navigation"><Icon name="menu" /></button>
-          <div className="breadcrumb"><span>Workspace</span><span>/</span><strong>{screen.label}</strong></div>
-          <div className="topbar-tools"><span className="context-label">{tab === 'alerts' ? 'Monitoring workspace' : tab === 'certificate-expiry' ? 'Certificate inventory' : source}</span><div className="credentials"><button className="credential-button" onClick={() => setKeyOpen(!keyOpen)} aria-expanded={keyOpen}><Icon name="key" size={16} /><span>{apiKey ? 'Access key set' : 'Set access key'}</span></button>{keyOpen && <div className="credential-popover"><label htmlFor="api-key">API access key</label><input id="api-key" type="password" autoFocus autoComplete="off" placeholder="HG_ADMIN_KEY" value={apiKey} onChange={e => { const value = e.target.value; setApiKey(value); localStorage.setItem('hg_api_key', value) }} /><small>Saved in this browser. Used for protected API requests.</small><button onClick={() => { setKeyOpen(false); setCredentialRevision(n => n + 1) }}>Done</button></div>}</div></div>
+          <button ref={menuButton} className="mobile-menu icon-button" onClick={() => setNavOpen(!navOpen)} aria-expanded={navOpen} aria-label={translate("Open navigation")}><Icon name="menu" /></button>
+          <h1 className="workspace-title">{translate(screen.title)}</h1>
+          {signOut ? <div className="topbar-tools"><button className="credential-button" onClick={signOut}>{translate("Sign out")}</button></div> : <div className="topbar-tools"><button className="credential-button" onClick={() => { setKeyOpen(false); setSetup(true) }}>{translate("Setup")}</button><div className="credentials"><button className="credential-button" onClick={() => setKeyOpen(!keyOpen)} aria-expanded={keyOpen}><Icon name="key" size={16} /><span>{apiKey ? translate("Access key set") : translate("Set access key")}</span></button>{keyOpen && <div className="credential-popover"><label htmlFor="api-key">{translate("API access key")}</label><input id="api-key" type="password" autoFocus autoComplete="off" placeholder="HG_ADMIN_KEY" value={apiKey} onChange={e => { const value = e.target.value; setApiKey(value); localStorage.setItem('hg_api_key', value) }} /><small>{translate("Saved in this browser. Used for protected API requests.")}</small><button onClick={() => { setKeyOpen(false); setCredentialRevision(n => n + 1) }}>{translate("Done")}</button></div>}</div></div>}
         </header>
         <main id="workspace" className="workspace-main">
-          <div className="page-heading"><div><h1>{screen.title}</h1><p>{screen.description}</p></div>{tab !== 'certificate-expiry' && <div className="page-actions">{!isGlobal && <button className="secondary" onClick={() => setEditorOpen(previous => ({ ...previous, [tab]: !(previous[tab] ?? true) }))} aria-expanded={showEditor}><Icon name="code" size={16} />{showEditor ? 'Hide config' : 'Show config'}</button>}<button className="secondary load-config" disabled={busy !== null || !canLoad} onClick={() => void run(undefined, true)}><Icon name="download" size={16} />{busy === 'load' ? `Loading ${scopeLabel}…` : 'Load server config'}</button><button className="analyze-button" disabled={busy !== null || !config.trim()} onClick={() => void run()}><Icon name="search" size={16} />{busy === 'analyze' ? 'Analyzing…' : 'Analyze config'}</button></div>}</div>
           <div className="server-context">
             <div className="server-selector">
-              <label htmlFor="workspace-server">HAProxy server</label>
+              <label htmlFor="workspace-server">{translate("HAProxy server")}</label>
               <select id="workspace-server" value={target} onChange={e => changeTarget(e.target.value)} aria-describedby="server-context-hint">
-                <option value="manual">Manual working copy</option>
-                <option value="control-plane">Control plane host</option>
-                {nodes.map(node => <option key={node.id} value={node.id}>{node.name} · {node.address} · {node.status}</option>)}
-                {remote && !selectedNode && <option value={target} disabled>Selected server unavailable</option>}
+                <option value="manual">{translate("Manual working copy")}</option>
+                <option value="control-plane">{translate("Control plane host")}</option>
+                {nodes.map(node => <option key={node.id} value={node.id}>{node.name} · {node.address} · {translate(node.status)}</option>)}
+                {remote && !selectedNode && <option value={target} disabled>{translate("Selected server unavailable")}</option>}
               </select>
             </div>
             <div className="server-context-details" id="server-context-hint" aria-live="polite">
-              <strong>{scopeLabel}{selectedNode && <span className={`server-state ${selectedNode.status}`}>{selectedNode.status}</span>}</strong>
-              <span>{tab === 'cluster' ? 'Fleet management · deployment targets are selected below.'
-                : tab === 'audit' ? 'Audit history covers all servers.'
-                : tab === 'versions' ? 'Saved versions are shared. Restore into this server’s working copy.'
-                : tab === 'alerts' ? 'Monitoring covers the fleet. Manual evaluation uses the selected working copy.'
-                : tab === 'certificate-expiry' && selectedNode ? 'Certificate dates come from this server’s agent. No config load is required.'
-                : target === 'manual' ? 'Select a server to load its configuration and view its runtime data.'
-                : selectedNode?.status === 'pending' ? 'Waiting for the agent’s first connection.'
-                : remote && selectedNode?.status !== 'online' ? 'Agent unavailable. Previously loaded configuration remains a working copy.'
-                : loaded ? source : 'Load server config to inspect this server. No configuration has been loaded yet.'}</span>
-              {serverError && <span className="server-list-error" role="status">Could not refresh server list: {serverError}</span>}
+              <strong>{tab === 'dashboard' ? translate("Server monitoring") : translate(source)}{selectedNode && <span className={`server-state ${translate(selectedNode.status)}`}>{translate(selectedNode.status)}</span>}</strong>
+              <span>{tab === 'dashboard' ? translate("Select a server to inspect traffic and certificates.")
+                : tab === 'cluster' ? translate("Fleet management · deployment targets are selected below.")
+                : tab === 'audit' ? translate("Audit history covers all servers.")
+                : tab === 'versions' ? translate("Saved versions are shared. Restore into this server’s working copy.")
+                : tab === 'alerts' ? translate("Monitoring covers the fleet. Manual evaluation uses the selected working copy.")
+                : tab === 'certificate-expiry' && selectedNode ? translate("Certificate dates come from this server’s agent. No config load is required.")
+                : target === 'manual' ? translate("Choose a server or edit the working copy.")
+                : selectedNode?.status === 'pending' ? translate("Waiting for the agent’s first connection.")
+                : remote && selectedNode?.status !== 'online' ? translate("Agent unavailable. Previously loaded configuration remains a working copy.")
+                : loaded ? null : translate("Load server config to inspect this server. No configuration has been loaded yet.")}</span>
+              {serverError && <span className="server-list-error" role="status">{translate("Could not refresh server list:")} {serverError}</span>}
             </div>
+            {tab !== 'certificate-expiry' && tab !== 'dashboard' && <div className="page-actions">{!isGlobal && <button className="secondary" onClick={() => setEditorOpen(previous => ({ ...previous, [tab]: !(previous[tab] ?? true) }))} aria-expanded={showEditor}><Icon name="code" size={16} />{showEditor ? translate("Hide config") : translate("Edit config")}</button>}{target !== 'manual' && <button className="secondary load-config" disabled={busy !== null || !canLoad} onClick={() => void run(undefined, true)}><Icon name="download" size={16} />{busy === 'load' ? `Loading ${scopeLabel}…` : translate("Load server config")}</button>}<button className="analyze-button" disabled={busy !== null || !config.trim()} onClick={() => void run()}><Icon name="search" size={16} />{busy === 'analyze' ? translate("Analyzing…") : translate("Analyze config")}</button></div>}
           </div>
-          {error && <div className="workspace-error" role="alert"><Icon name="shield" /><div><strong>Could not complete the request</strong><p>{error}</p></div><button onClick={() => void run()}>Retry analysis</button><button className="icon-button" aria-label="Dismiss error" onClick={() => setError(null)}><Icon name="close" /></button></div>}
-          {tab === 'topology' && <div className="topology-summary"><div><span>Frontends</span><strong>{counts?.[0] ?? '—'}</strong></div><div><span>Backend pools</span><strong>{counts?.[1] ?? '—'}</strong></div><div><span>Servers</span><strong>{counts?.[2] ?? '—'}</strong></div><div className="analysis-status"><span>Configuration analysis</span><strong>{stale ? 'Changes pending' : updated ? 'Analyzed' : 'Not analyzed'}</strong><small>{stale ? 'Run analysis to update the graph' : updated ? `Updated ${updated.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'Run analysis to discover routes'}</small></div></div>}
+          <div aria-live="polite" className="hg-outcomes">
+            {nodes.map(n => {
+              const d = n.latest_deployment
+              if (!d || (d.status === 'applied' && tab !== 'cluster')) return null
+              const state = d.status === 'failed' && d.message.startsWith('rolled back and verified') ? translate("rolled back") : d.status
+              return <div key={d.id} className={'hg-deploy '+d.status}>
+                <strong>{n.name} · {d.version ? 'v'+d.version : translate("Preflight")} · {state}</strong>
+                <span>{d.status === 'pending' ? (n.status === 'online' ? translate("Waiting for agent confirmation") : translate("Waiting for the agent to reconnect")) : d.message}</span>
+              </div>
+            })}
+          </div>
+          {error && <div className="workspace-error" role="alert"><Icon name="shield" /><div><strong>{translate("Could not complete the request")}</strong><p>{error}</p></div><button onClick={() => void run()}>{translate("Retry analysis")}</button><button className="icon-button" aria-label={translate("Dismiss error")} onClick={() => setError(null)}><Icon name="close" /></button></div>}
+          {tab === 'topology' && <div className="topology-summary"><div><span>{translate("Frontends")}</span><strong>{counts?.[0] ?? '—'}</strong></div><div><span>{translate("Backend pools")}</span><strong>{counts?.[1] ?? '—'}</strong></div><div><span>{translate("Servers")}</span><strong>{counts?.[2] ?? '—'}</strong></div><div className="analysis-status"><span>{translate("Configuration analysis")}</span><strong>{stale ? translate("Changes pending") : updated ? translate("Analyzed") : translate("Not analyzed")}</strong><small>{stale ? translate("Run analysis to update the graph") : updated ? `Updated ${updated.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : translate("Run analysis to discover routes")}</small></div></div>}
           <div className={`workbench ${showEditor ? 'with-editor' : ''} ${tab === 'topology' ? 'topology-workbench' : ''}`}>
-            {showEditor && <section className="config-editor" aria-labelledby="config-title"><div className="editor-heading"><div><Icon name="code" size={16} /><h2 id="config-title">haproxy.cfg</h2></div><span>{source === 'Sample configuration' ? 'Sample' : 'Working copy'}</span></div><div className="code-area"><div className="line-numbers" aria-hidden="true">{config.split('\n').map((_, i) => <span key={i}>{i + 1}</span>)}</div><textarea aria-label="HAProxy configuration" spellCheck={false} value={config} onChange={e => edit(e.target.value)} placeholder="Paste your HAProxy configuration…" /></div><div className="editor-footer"><span>Plain text · UTF-8</span><span>{config.split('\n').length} lines</span></div></section>}
-            <section className={`screen-panel screen-${tab}`} aria-label={screen.title} key={`${tab}-${target}-${credentialRevision}`} aria-busy={busy !== null}>
-              {tab === 'topology' && <><div className="canvas-heading"><h2>Request path</h2><div className="canvas-legend"><span>Frontend</span><Icon name="arrow" size={14} /><span>Backend</span><Icon name="arrow" size={14} /><span>Server</span></div></div>{graph ? <TopologyView graph={graph} /> : <div className="topology-empty"><div className="path-preview" aria-hidden="true"><span>Frontend</span><Icon name="arrow" /><span>Backend</span><Icon name="arrow" /><span>Server</span></div><h3>Make your traffic path visible</h3><p>Analyze the sample configuration or load your server config to discover frontends, routing rules and backend servers.</p><button onClick={() => void run()} disabled={busy !== null || !config.trim()}>Analyze this configuration<Icon name="arrow" size={16} /></button><small>Configuration view · no live traffic data</small></div>}<div className="canvas-footer"><span>Config → frontend → backend → server</span><span>{stale ? 'Graph reflects the previous analysis' : 'Configuration topology'}</span></div></>}
-              {tab === 'findings' && (analysis ? <><FixBar config={config} result={analysis} onContentChange={changeAndAnalyze} /><FindingsPanel result={analysis} /></> : <div className="panel-empty"><Icon name="search" size={28} /><h2>No analysis yet</h2><p>Analyze a configuration to review findings and available fixes.</p><button onClick={() => void run()} disabled={busy !== null || !config.trim()}>Analyze configuration</button></div>)}
+            {showEditor && <section className="config-editor" aria-labelledby="config-title"><div className="editor-heading"><div><Icon name="code" size={16} /><h2 id="config-title">haproxy.cfg</h2></div><span>{source === 'Sample configuration' ? translate("Sample") : translate("Working copy")}</span></div><div className="code-area"><div className="line-numbers" aria-hidden="true">{config.split('\n').map((_, i) => <span key={i}>{i + 1}</span>)}</div><textarea aria-label={translate("HAProxy configuration")} spellCheck={false} value={config} onChange={e => edit(e.target.value)} placeholder={translate("Paste your HAProxy configuration…")} /></div><div className="editor-footer"><span>{translate("Plain text · UTF-8")}</span><span>{config.split('\n').length} {translate("lines")}</span></div></section>}
+            <section className={`screen-panel screen-${tab}`} aria-label={translate(screen.title)} key={`${tab}-${target}-${credentialRevision}`} aria-busy={busy !== null}>
+              {tab === 'topology' && <><div className="canvas-heading"><h2>{translate("Request path")}</h2><div className="canvas-legend"><span>{translate("Frontend")}</span><Icon name="arrow" size={14} /><span>{translate("Backend")}</span><Icon name="arrow" size={14} /><span>{translate("Server")}</span></div></div>{graph ? <TopologyView graph={graph} /> : <div className="topology-empty"><div className="path-preview" aria-hidden="true"><span>{translate("Frontend")}</span><Icon name="arrow" /><span>{translate("Backend")}</span><Icon name="arrow" /><span>{translate("Server")}</span></div><h3>{translate("Make your traffic path visible")}</h3><p>{translate("Analyze the sample configuration or load your server config to discover frontends, routing rules and backend servers.")}</p><button onClick={() => void run()} disabled={busy !== null || !config.trim()}>{translate("Analyze this configuration")}<Icon name="arrow" size={16} /></button><small>{translate("Configuration view · no live traffic data")}</small></div>}<div className="canvas-footer"><span>{translate("Config → frontend → backend → server")}</span><span>{stale ? translate("Graph reflects the previous analysis") : translate("Configuration topology")}</span></div></>}
+              {tab === 'findings' && (analysis ? <><FixBar config={config} result={analysis} onContentChange={changeAndAnalyze} /><FindingsPanel result={analysis} /></> : <div className="panel-empty"><Icon name="search" size={28} /><h2>{translate("No analysis yet")}</h2><p>{translate("Analyze a configuration to review findings and available fixes.")}</p><button onClick={() => void run()} disabled={busy !== null || !config.trim()}>{translate("Analyze configuration")}</button></div>)}
               {tab === 'builder' && <BuilderPanel config={config} onApply={(text, go) => { changeAndAnalyze(text); if (go) navigate('cluster') }} />}
               {tab === 'ssl' && <SslPanel config={config} node={selectedNode} scopeLabel={scopeLabel} readServerFiles={target === 'control-plane'} onManageCertificates={selectedNode ? () => { setCertificateNodeId(selectedNode.id); navigate('cluster') } : undefined} />}
               {tab === 'security' && <SecurityPanel config={config} />}
               {tab === 'assistant' && <AssistantPanel config={config} nodeId={remote ? target : undefined} includeMetrics={target !== 'manual'} scopeLabel={scopeLabel} />}
               {tab === 'cluster' && <ClusterPanel config={config} bundleFiles={bundleFiles} onLoadConfig={loadFromNode} certificateNodeId={certificateNodeId} sourceLabel={scopeLabel} />}
-              {tab === 'alerts' && <><details className="log-disclosure"><summary>Include access logs in this evaluation <span>Optional</span></summary><label htmlFor="alert-logs">HAProxy access logs</label><textarea id="alert-logs" className="log-input" value={logs} onChange={e => setLogs(e.target.value)} placeholder="Paste HAProxy access logs…" rows={5} /></details><AlertsPanel config={config} logs={logs || undefined} readServerFiles={target === 'control-plane'} /></>}
+              {tab === 'alerts' && <><details className="log-disclosure"><summary>{translate("Include access logs in this evaluation")} <span>{translate("Optional")}</span></summary><label htmlFor="alert-logs">{translate("HAProxy access logs")}</label><textarea id="alert-logs" className="log-input" value={logs} onChange={e => setLogs(e.target.value)} placeholder={translate("Paste HAProxy access logs…")} rows={5} /></details><AlertsPanel config={config} logs={logs || undefined} readServerFiles={target === 'control-plane'} /></>}
               {tab === 'audit' && <AuditPanel />}
               {tab === 'versions' && <VersionsPanel config={config} onRestore={changeAndAnalyze} />}
-              {tab === 'dashboard' && <Dashboard node={selectedNode} controlPlane={target === 'control-plane'} inventory={certificateInventory} onViewExpiry={filter => { navigate('certificate-expiry'); setExpiryFilter(filter) }} />}
+              {tab === 'dashboard' && <Fleet nodes={nodes} updated={lastRefresh} stale={!!serverError} select={changeTarget} inspect={id => { changeTarget(id); navigate('certificate-expiry') }} add={() => navigate('cluster')} />}
+              {tab === 'dashboard' && target !== 'manual' && <Dashboard node={selectedNode} controlPlane={target === 'control-plane'} inventory={certificateInventory} onViewExpiry={filter => { navigate('certificate-expiry'); setExpiryFilter(filter) }} />}
               {tab === 'certificate-expiry' && <CertificateExpiryPanel node={selectedNode} inventory={certificateInventory} filter={expiryFilter} onFilterChange={setExpiryFilter} />}
             </section>
           </div>
         </main>
-        <footer className="workspace-footer"><span>HAProxy Guard</span><span>Configuration changes are applied through the cluster agent.</span><span>Control plane / v0.1.0</span></footer>
+        <footer className="workspace-footer"><span>HAProxy Guard</span><span>{translate("Configuration changes are applied through the cluster agent.")}</span><span>{translate("Control plane / v0.1.0")}</span></footer>
       </div>
     </div>
   )

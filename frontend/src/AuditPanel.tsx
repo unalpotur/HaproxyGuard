@@ -1,3 +1,4 @@
+import { translate } from './i18n'
 import { useCallback, useEffect, useState } from 'react'
 import { whoami, auditLog, type Principal, type AuditEntry } from './api'
 
@@ -27,18 +28,17 @@ export default function AuditPanel() {
     <div className="audit-panel">
       {error && <p className="error">{error}</p>}
       {me && (
-        <p className="whoami">
-          Acting as <strong>{me.name}</strong>
+        <p className="whoami"> {translate("Acting as")} <strong>{me.name}</strong>
           <span className={`role ${me.role}`}>{me.role}</span>
-          {me.name === 'anonymous' && <small> — RBAC is open (set HG_ADMIN_KEY to enforce roles)</small>}
+          {me.name === 'anonymous' && <small> {translate("— RBAC is open (set HG_ADMIN_KEY to enforce roles)")}</small>}
         </p>
       )}
       <table className="node-table">
         <thead>
-          <tr><th>#</th><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Status</th></tr>
+          <tr><th>#</th><th>{translate("When")}</th><th>{translate("Actor")}</th><th>{translate("Action")}</th><th>{translate("Target")}</th><th>{translate("Status")}</th></tr>
         </thead>
         <tbody>
-          {entries.length === 0 && <tr><td colSpan={6} className="empty">No audit entries yet.</td></tr>}
+          {entries.length === 0 && <tr><td colSpan={6} className="empty">{translate("No audit entries yet.")}</td></tr>}
           {entries.map((e) => (
             <tr key={e.id}>
               <td>{e.id}</td>

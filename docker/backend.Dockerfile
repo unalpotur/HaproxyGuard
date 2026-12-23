@@ -4,7 +4,7 @@ WORKDIR /srv
 
 # haproxy binary enables real `haproxy -c` validation (auto-fix, cluster deploy).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends haproxy openssh-client sshpass \
+ && apt-get install -y --no-install-recommends haproxy openssh-client sshpass libcairo2 fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*
 
 # Install the package and its dependencies.
@@ -12,7 +12,8 @@ COPY backend/pyproject.toml ./
 COPY backend/app ./app
 COPY backend/alembic.ini ./
 COPY backend/alembic ./alembic
-RUN pip install --no-cache-dir '.[ai]'
+RUN python -m pip install --no-cache-dir --upgrade 'pip>=26.2' \
+ && python -m pip install --no-cache-dir '.[ai]'
 
 EXPOSE 8000
 

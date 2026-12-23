@@ -1,3 +1,4 @@
+import { translate } from './i18n'
 import { useState } from 'react'
 import {
   previewFixes, applyFixes, rollbackFix,
@@ -53,12 +54,10 @@ export default function FixBar({ config, result, onContentChange }: Props) {
   return (
     <div className="fixbar">
       <div className="fixbar-actions">
-        <strong>{fixableCount} auto-fixable</strong>
-        <button onClick={preview} disabled={busy || fixableCount === 0}>Preview fixes</button>
-        <button onClick={apply} disabled={busy || fixableCount === 0} className="primary">
-          Apply &amp; rerun
-        </button>
-        {version && <button onClick={undo} disabled={busy} className="warn">Undo</button>}
+        <strong>{fixableCount} {translate("auto-fixable")}</strong>
+        <button onClick={preview} disabled={busy || fixableCount === 0}>{translate("Preview fixes")}</button>
+        <button onClick={apply} disabled={busy || fixableCount === 0} className="primary"> {translate("Apply & rerun")} </button>
+        {version && <button onClick={undo} disabled={busy} className="warn">{translate("Undo")}</button>}
       </div>
       {error && <p className="error">{error}</p>}
       {proposal && (
@@ -74,14 +73,14 @@ export default function FixBar({ config, result, onContentChange }: Props) {
               {proposal.validation && (
                 <p className={proposal.validation.ok ? 'valid-ok' : 'valid-bad'}>
                   {proposal.validation.ran
-                    ? (proposal.validation.ok ? '✓ haproxy -c passed' : '✗ haproxy -c failed')
-                    : 'validation skipped'}
+                    ? (proposal.validation.ok ? translate("✓ haproxy -c passed") : translate("✗ haproxy -c failed"))
+                    : translate("validation skipped")}
                 </p>
               )}
               <pre className="diff">{proposal.diff}</pre>
             </>
           ) : (
-            <p className="empty">No automatic changes available.</p>
+            <p className="empty">{translate("No automatic changes available.")}</p>
           )}
         </div>
       )}

@@ -1,3 +1,6 @@
+import { translate } from './i18n'
+import BackendHealth from './BackendHealth'
+import Operations from './Operations'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { type ClusterNode } from './api'
 import { CertificateExpirySummary } from './CertificateExpiryPanel'
@@ -19,23 +22,25 @@ function NodeOverview({ node, inventory, onViewExpiry }: {
   return <>
     <div className="dash-card">
       <div className="dash-card-head"><h4>{node.name}</h4><small>{node.address}</small></div>
-      <div className={`node-card ${node.status}`}>
-        <div className="node-card-top"><span className="dot" style={{ background: NODE_STATUS_COLOR[node.status] }} /><strong>{node.name}</strong><span className="node-card-status">{node.status}</span></div>
+      <div className={`node-card ${translate(node.status)}`}>
+        <div className="node-card-top"><span className="dot" style={{ background: NODE_STATUS_COLOR[node.status] }} /><strong>{node.name}</strong><span className="node-card-status">{translate(node.status)}</span></div>
         <div className="node-card-meta">
           <span>HAProxy <b>{node.haproxy_version ?? '—'}</b></span>
-          <span>Agent <b>{node.agent_version ?? '—'}</b></span>
-          <span>Service <b style={{ color: NODE_SVC_COLOR[node.service_status] ?? '#94a3b8' }}>{node.service_status}</b></span>
-          <span>Config version <b>{node.applied_version ?? '—'} / {node.pending_version ?? '—'}</b></span>
-          <span>Config hash <b>{node.config_hash ?? '—'}</b></span>
-          <span>Last heartbeat <b>{node.last_seen ? new Date(node.last_seen).toLocaleString() : 'Never'}</b></span>
+          <span>{translate("Agent")} <b>{node.agent_version ?? '—'}</b></span>
+          <span>{translate("Service")} <b style={{ color: NODE_SVC_COLOR[node.service_status] ?? '#94a3b8' }}>{translate(node.service_status)}</b></span>
+          <span>{translate("Config version")} <b>{node.applied_version ?? '—'} / {node.pending_version ?? '—'}</b></span>
+          <span>{translate("Config hash")} <b>{node.config_hash ?? '—'}</b></span>
+          <span>{translate("Last heartbeat")} <b>{node.last_seen ? new Date(node.last_seen).toLocaleString() : translate("Never")}</b></span>
         </div>
       </div>
     </div>
+    <BackendHealth key={node.id} node={node} />
+    <Operations node={node} />
     <CertificateExpirySummary node={node} inventory={inventory} onView={onViewExpiry} />
     <div className="dash-card">
-      <div className="dash-card-head"><h4>{node.name} · live metrics</h4><small>{node.status === 'online' ? 'Agent telemetry' : 'Last reported telemetry · agent unavailable'}</small></div>
-      {rows.length === 0 ? <p className="empty" style={{ padding: 12 }}>No metrics received from this server. Check the agent’s local HAProxy stats socket.</p> :
-      <table><thead><tr><th>Proxy</th><th>Type</th><th>Status</th><th>Sessions</th><th>Rate</th><th>2xx</th><th>4xx</th><th>5xx</th><th>rtime</th></tr></thead>
+      <div className="dash-card-head"><h4>{node.name} {translate("· live metrics")}</h4><small>{node.status === 'online' ? translate("Agent telemetry") : translate("Last reported telemetry · agent unavailable")}</small></div>
+      {rows.length === 0 ? <p className="empty" style={{ padding: 12 }}>{translate("No metrics received from this server. Check the agent’s local HAProxy stats socket.")}</p> :
+      <table><thead><tr><th>{translate("Proxy")}</th><th>{translate("Type")}</th><th>{translate("Status")}</th><th>{translate("Sessions")}</th><th>{translate("Rate")}</th><th>2xx</th><th>4xx</th><th>5xx</th><th>{translate("rtime")}</th></tr></thead>
         <tbody>{rows.map((r, i) => <tr key={`${r.pxname}-${r.svname}-${i}`}>
           <td>{r.pxname}</td><td>{r.svname}</td><td><span className="dot" style={{ background: STATUS_COLOR(r.status) }} /> {r.status}</td>
           <td>{r.scur}</td><td>{r.rate || r.req_rate}</td><td>{r.hrsp_2xx}</td><td>{r.hrsp_4xx}</td><td className={Number(r.hrsp_5xx) > 0 ? 'warn' : ''}>{r.hrsp_5xx}</td><td>{r.rtime ? `${r.rtime}ms` : '—'}</td>
@@ -108,7 +113,7 @@ function ControlPlaneMetrics() {
 
     ws.onopen = () => { setConnected(true); setNeedToken(false) }
     ws.onclose = () => setConnected(false)
-    ws.onerror = () => setError('WebSocket connection failed — is the backend running with HAPROXY_STATS_ADDR set?')
+    ws.onerror = () => setError(translate("WebSocket connection failed — is the backend running with HAPROXY_STATS_ADDR set?"))
     ws.onmessage = (ev) => {
       const snap: Snapshot = JSON.parse(ev.data)
       if (snap.ok === false && !snap.rows) {
@@ -144,22 +149,22 @@ function ControlPlaneMetrics() {
     if (needToken) {
       return (
         <div style={{ padding: 12 }}>
-          <p>RBAC aktif — WebSocket'a bağlanmak için API token gerekli.</p>
-          <p style={{ color: '#64748b' }}>HG_ADMIN_KEY ile aynı değeri girin, veya Admin panelinden bir token oluşturun.</p>
+          <p>{translate("Enter an API token to connect to live metrics.")}</p>
+          <p style={{ color: '#64748b' }}>{translate("Use a token with monitoring access.")}</p>
           <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
             <input
               type="password" value={token} autoFocus
               onChange={(e) => saveToken(e.target.value)}
-              placeholder="API token…"
+              placeholder={translate("API token…")}
               style={{ flex: 1 }}
             />
-            <button onClick={connect}>Bağlan</button>
+            <button onClick={connect}>{translate("Connect")}</button>
           </div>
         </div>
       )
     }
     if (error && !snapshot?.rows?.length) return <p className="error-inline" style={{ padding: 12 }}>{error}</p>
-    if (!snapshot) return <p className="empty" style={{ padding: 12 }}>{connected ? 'Waiting for first snapshot…' : 'Connecting…'}</p>
+    if (!snapshot) return <p className="empty" style={{ padding: 12 }}>{connected ? translate("Waiting for first snapshot…") : translate("Connecting…")}</p>
 
     const rows = snapshot.rows.filter((r) => r.svname === 'FRONTEND' || r.svname === 'BACKEND' || r.type === '2')
     return (
@@ -171,15 +176,15 @@ function ControlPlaneMetrics() {
           <small>{new Date(snapshot.timestamp * 1000).toLocaleTimeString()}</small>
           {error && <span className="error-inline">{error}</span>}
           {token && (
-            <button className="ghost" onClick={() => { saveToken(''); setNeedToken(false) }} title="Clear token"
+            <button className="ghost" onClick={() => { saveToken(''); setNeedToken(false) }} title={translate("Clear token")}
                     style={{ padding: '2px 8px' }}>✕</button>
           )}
         </div>
         <table>
           <thead>
             <tr>
-              <th>Proxy</th><th>Member</th><th>Status</th><th>Sessions</th>
-              <th>Rate</th><th>Rate (60s)</th><th>2xx</th><th>4xx</th><th>5xx</th><th>rtime</th>
+              <th>{translate("Proxy")}</th><th>{translate("Member")}</th><th>{translate("Status")}</th><th>{translate("Sessions")}</th>
+              <th>{translate("Rate")}</th><th>{translate("Rate (60s)")}</th><th>2xx</th><th>4xx</th><th>5xx</th><th>{translate("rtime")}</th>
             </tr>
           </thead>
           <tbody>
@@ -209,8 +214,8 @@ function ControlPlaneMetrics() {
   return (
     <div className="dashboard">
       <div className="dash-card">
-        <div className="dash-card-head"><h4>Control plane HAProxy</h4>
-          <small>local stats socket (HAPROXY_STATS_ADDR)</small></div>
+        <div className="dash-card-head"><h4>{translate("Control plane HAProxy")}</h4>
+          <small>{translate("local stats socket (HAPROXY_STATS_ADDR)")}</small></div>
         {metricsBody()}
       </div>
     </div>
@@ -221,6 +226,6 @@ export default function Dashboard({ node, controlPlane = false, inventory, onVie
   node?: ClusterNode; controlPlane?: boolean; inventory: CertificateInventory; onViewExpiry: (filter: CertificateFilter) => void
 }) {
   if (controlPlane) return <ControlPlaneMetrics />
-  if (!node) return <div className="panel-empty"><h2>Select a HAProxy server</h2><p>Choose a server above to view its status and runtime metrics.</p></div>
+  if (!node) return <div className="panel-empty"><h2>{translate("Select a HAProxy server")}</h2><p>{translate("Choose a server above to view its status and runtime metrics.")}</p></div>
   return <div className="dashboard"><NodeOverview node={node} inventory={inventory} onViewExpiry={onViewExpiry} /></div>
 }

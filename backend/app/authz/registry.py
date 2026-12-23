@@ -12,6 +12,8 @@ import secrets
 from datetime import datetime, timezone
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..db import AsyncSessionLocal
@@ -50,7 +52,10 @@ class PrincipalRegistry:
             row = PrincipalRow(name=name, role=role)
             db.add(row)
             db.add(TokenRow(token_hash=_hash(token), principal_name=name))
-            await db.commit()
+            try:
+                await db.commit()
+            except IntegrityError as exc:
+                raise ValueError("Account already exists") from exc
         return PrincipalCreated(principal=Principal(name=name, role=role), token=token)
 
     async def authenticate(self, token: str) -> Principal | None:
@@ -72,6 +77,15 @@ class PrincipalRegistry:
         async with self._sf() as db:
             result = await db.execute(select(PrincipalRow))
             return [Principal(name=r.name, role=r.role) for r in result.scalars()]
+
+    async def change_role(self, name: str, role: str) -> Principal:
+        async with self._sf() as db:
+            row = await db.get(PrincipalRow, name, with_for_update=True)
+            if row is None:
+                raise HTTPException(404, "Unknown principal")
+            row.role = role
+            await db.commit()
+            return Principal(name=name, role=role)
 
     async def remove(self, name: str) -> bool:
         async with self._sf() as db:

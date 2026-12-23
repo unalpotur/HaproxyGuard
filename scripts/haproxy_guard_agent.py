@@ -31,7 +31,7 @@ Docker mode:
 
 Common:
     INTERVAL           Seconds between heartbeats      (default: 10)
-    AGENT_VERSION      Reported agent version          (default: 2.2.0)
+    AGENT_VERSION      Reported agent version          (default: 2.9.1)
     CERT_DIR           Directory for cert files        (default: /etc/haproxy/certs)
     STATS_SOCKET       HAProxy stats socket override   (default: parsed from config)
 
@@ -56,6 +56,7 @@ import stat
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 import shutil
 import socket
 import subprocess
@@ -65,7 +66,7 @@ import time
 import urllib.error
 import urllib.request
 
-AGENT_VERSION = os.environ.get("AGENT_VERSION", "2.5.0")
+AGENT_VERSION = os.environ.get("AGENT_VERSION", "2.9.1")
 _VERSION_RE = re.compile(r"HAProxy version (\S+)")
 _STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(
     os.path.expanduser("~"), ".haproxy-guard-agent", "state.json")
@@ -122,7 +123,7 @@ def _parse_labels(raw: str) -> dict[str, str]:
 # Read `show stat` from this node's local stats socket and ship a compact
 # summary in each heartbeat so the control plane can show per-node metrics.
 
-_STAT_FIELDS = ("pxname", "svname", "type", "status", "scur", "rate", "req_rate",
+_STAT_FIELDS = ("stot", "hrsp_3xx", "pxname", "svname", "type", "status", "scur", "rate", "req_rate",
                 "hrsp_2xx", "hrsp_4xx", "hrsp_5xx", "rtime", "check_status")
 
 
@@ -201,6 +202,57 @@ def parse_stat_csv(raw: str, limit: int = 300) -> list[dict]:
     return out
 
 
+_cpu_previous = None
+
+
+def host_metrics():
+    """Use Linux host counters. Omit missing data rather than reporting zeros."""
+    global _cpu_previous
+    result = {}
+    try:
+        with open("/proc/stat") as stream:
+            ticks = list(map(int, stream.readline().split()[1:9]))
+        total, idle = sum(ticks), ticks[3] + ticks[4]
+        if _cpu_previous and total > _cpu_previous[0]:
+            busy = 1 - (idle - _cpu_previous[1]) / (total - _cpu_previous[0])
+            result["cpu"] = round(100 * max(0, min(1, busy)), 1)
+        _cpu_previous = total, idle
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        with open("/proc/meminfo") as stream:
+            mem = {line.split(":")[0]: int(line.split()[1]) for line in stream}
+        result["ram"] = round(100 * (1 - mem["MemAvailable"] / mem["MemTotal"]), 1)
+    except (OSError, ValueError, KeyError, ZeroDivisionError, IndexError):
+        pass
+    try:
+        disk = shutil.disk_usage("/")
+        result["disk"] = round(100 * disk.used / disk.total, 1)
+        result["free_bytes"] = disk.free
+    except (OSError, ZeroDivisionError):
+        pass
+    return result
+
+
+def backup_config(cfg_path):
+    """Save the active config on change. Never send its contents as telemetry."""
+    folder = Path(os.getenv("HG_BACKUP_DIR", "/var/lib/haproxy-guard/backups"))
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if folder.is_symlink() or folder.stat().st_uid != os.geteuid():
+        raise OSError("Untrusted backup directory")
+    folder.chmod(0o700)
+    data = Path(cfg_path).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()[:16]
+    existing = sorted(folder.glob("haproxy-*.cfg"))
+    if not existing or existing[-1].read_bytes() != data:
+        dest = folder / f"haproxy-{time.time_ns()}-{digest}.cfg"
+        _replace_aux_file(str(dest), data, 0o600)
+        existing.append(dest)
+    for old in existing[:-20]:
+        old.unlink()
+    return {"count": min(20, len(existing)), "at": existing[-1].stat().st_mtime, "hash": digest}
+
+
 def collect_metrics(stats_addr: str | None) -> dict:
     if not stats_addr:
         return {}
@@ -265,11 +317,44 @@ def _replace_aux_file(path: str, data: bytes, mode: int = 0o600) -> None:
             os.unlink(temporary)
 
 
+def _deployment_healthy() -> bool:
+    """Check the supervisor and optionally an operator-defined local HTTP endpoint."""
+    import http.client
+    port = os.environ.get("DEPLOY_HEALTH_PORT")
+    for attempt in range(5):
+        time.sleep(0.5)
+        if _MODE == "docker":
+            rc, out = _run(["docker", "inspect", "-f", "{{.State.Running}}", _CONTAINER], timeout=3)
+            if rc or out.strip() != "true":
+                continue
+        elif _run(["systemctl", "is-active", "--quiet", "haproxy"], timeout=3)[0]:
+            continue
+        if port:
+            conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=2)
+            try:
+                conn.request("GET", os.environ.get("DEPLOY_HEALTH_PATH", "/"))
+                if not 200 <= conn.getresponse().status < 300:
+                    continue
+            except (OSError, http.client.HTTPException):
+                continue
+            finally:
+                conn.close()
+        return True
+    return False
+
+
 def apply_config_bundle(content: str, files: dict | None, cfg_path: str,
                         reload_cmd: list[str]) -> tuple[bool, str]:
     """Validate and reload a config with its files; restore files on failure."""
     snapshots = {}
+    attempted = False
+    previous_config = None
     try:
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, encoding="utf-8", newline="") as stream:
+                previous_config = stream.read()
+        if previous_config is None and (reload_cmd or _MODE == "docker"):
+            return False, "preflight failed: no local rollback configuration"
         decoded = {}
         # Validate the entire file set before touching disk.
         for path, encoded in (files or {}).items():
@@ -289,12 +374,18 @@ def apply_config_bundle(content: str, files: dict | None, cfg_path: str,
             else:
                 _replace_aux_file(path, data)
         ok, message = validate_fn(content)
-        if ok:
+        if not ok:
+            message = "target validation failed: " + message
+        else:
+            attempted = True
             ok, message = apply_config_fn(content, cfg_path, reload_cmd)
-        if ok:
-            return True, message
-    except (OSError, ValueError, TypeError) as exc:
+            if ok and _deployment_healthy():
+                return True, "target validated, reloaded and healthy"
+            if ok:
+                message = "post-reload health check failed"
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         message = str(exc)
+    restore_errors = []
     for path, previous in snapshots.items():
         try:
             if previous is None:
@@ -303,7 +394,20 @@ def apply_config_bundle(content: str, files: dict | None, cfg_path: str,
             else:
                 _replace_aux_file(path, previous[0], previous[1])
         except OSError as exc:
-            message += f"; restoring {path} failed: {exc}"
+            restore_errors.append(f"restoring {path} failed: {exc}")
+    if attempted and previous_config is not None:
+        try:
+            valid, detail = validate_fn(previous_config)
+            if valid:
+                valid, detail = apply_config_fn(previous_config, cfg_path, reload_cmd)
+            if not valid or not _deployment_healthy():
+                restore_errors.append("previous service not verified: " + detail)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+            restore_errors.append(str(exc))
+    if restore_errors:
+        return False, "ROLLBACK FAILED: " + "; ".join(restore_errors) + "; " + message
+    if attempted and previous_config is not None:
+        return False, "rolled back and verified: " + message
     return False, message
 
 
@@ -1318,6 +1422,100 @@ def heartbeat(url: str, node_id: str, token: str, payload: dict) -> dict:
 # ── main loop ────────────────────────────────────────────────────────────
 
 
+# Panel updates require a root-installed public key. The API never supplies it.
+UPDATE_HOME = Path("/opt/haproxy-guard")
+UPDATE_KEY = UPDATE_HOME / "agent-release.pem"
+UPDATE_STATE = UPDATE_HOME / ".agent-update.json"
+UPDATE_SCRIPT = UPDATE_HOME / "haproxy_guard_agent.py"
+
+
+def update_pin():
+    try:
+        if (Path(__file__).resolve() == UPDATE_SCRIPT and os.geteuid() == 0
+                and UPDATE_KEY.is_file() and Path("/run/systemd/system").exists()
+                and all(shutil.which(tool) for tool in ("openssl", "systemd-run", "flock"))
+                and all(p.stat().st_uid == 0 and not p.stat().st_mode & 0o022
+                        for p in (UPDATE_HOME, UPDATE_KEY, UPDATE_SCRIPT))):
+            return hashlib.sha256(UPDATE_KEY.read_bytes()).hexdigest()
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
+def update_report():
+    try:
+        return json.loads(UPDATE_STATE.read_text())
+    except (ValueError, OSError):
+        return {}
+
+
+def save_update(job_id, status):
+    tmp = UPDATE_STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(id=job_id, status=status)))
+    os.replace(tmp, UPDATE_STATE)
+
+
+def verify_agent(package, directory):
+    data = base64.b64decode(package["data"], validate=True)
+    signature = base64.b64decode(package["signature"], validate=True)
+    if len(data) > 1048576 or hashlib.sha256(data).hexdigest() != package["digest"]:
+        raise ValueError("Invalid package")
+    candidate = directory / "candidate.py"
+    candidate.write_bytes(data)
+    (directory / "signature").write_bytes(signature)
+    subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(UPDATE_KEY),
+                    "-signature", str(directory / "signature"), str(candidate)],
+                   check=True, timeout=10, capture_output=True)
+    match = re.search(rb'^AGENT_VERSION = os.environ.get\("AGENT_VERSION", "(\d+\.\d+\.\d+)"\)', data, re.M)
+    if (not match or match[1].decode() != package["version"]
+            or tuple(map(int, package["version"].split("."))) <= tuple(map(int, AGENT_VERSION.split(".")))):
+        raise ValueError("Version must increase")
+    compile(data, str(candidate), "exec")
+    return candidate
+
+
+def install_agent(package):
+    job_id = package.get("id")
+    if not isinstance(job_id, str) or not re.fullmatch("[0-9a-f]{32}", job_id) or not update_pin():
+        return
+    try:
+        with tempfile.TemporaryDirectory(dir=UPDATE_HOME) as temp:
+            candidate = verify_agent(package, Path(temp))
+            candidate.chmod(0o755)
+            previous = UPDATE_HOME / (".previous-" + job_id)
+            shutil.copy2(UPDATE_SCRIPT, previous)
+            # Independent of this process and of control-plane availability.
+            recovery = """
+                cd /opt/haproxy-guard || exit 1
+                exec 9>.agent-update.lock
+                flock 9
+                test -f ".previous-$1" || exit 0
+                mv ".previous-$1" haproxy_guard_agent.py || exit 1
+                printf '{"id":"%s","status":"rolled_back"}' "$1" >.agent-update.json
+                systemctl reset-failed haproxy-guard-agent.service || :
+                systemctl restart haproxy-guard-agent.service
+            """
+            subprocess.run(["systemd-run", "--unit=hg-agent-" + job_id, "--collect", "--on-active=100s", "--timer-property=AccuracySec=1s",
+                            "/bin/sh", "-ec", recovery, "recover", job_id], check=True, timeout=10)
+            save_update(job_id, "verifying")
+            os.replace(candidate, UPDATE_SCRIPT)
+        os.execv(sys.executable, [sys.executable, str(UPDATE_SCRIPT)])
+    except (KeyError, TypeError, ValueError, OSError, SyntaxError, subprocess.SubprocessError) as exc:
+        print("[agent] update failed:", type(exc).__name__, file=sys.stderr)
+        save_update(job_id, "failed")
+
+
+def confirm_agent(report):
+    import fcntl
+    job_id = report["id"]
+    with (UPDATE_HOME / ".agent-update.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = UPDATE_HOME / (".previous-" + job_id)
+        if previous.exists() and update_report() == report:
+            previous.unlink()
+            save_update(job_id, "success")
+
+
 def main() -> int:
     url = os.environ.get("GUARD_URL")
     if not url:
@@ -1359,8 +1557,12 @@ def main() -> int:
     else:
         reload_cmd = []
 
+    agent_started_at = time.time()
     hav = haproxy_version_fn()
 
+    backup = {}
+    next_backup = 0
+    deployment_failure = None
     current_version: int | None = None
     current_content = ""
     if os.path.exists(cfg_path):
@@ -1381,6 +1583,7 @@ def main() -> int:
             old_handlers[signum] = signal.getsignal(signum)
             signal.signal(signum, lambda _signum, _frame: stopping.set())
     try:
+        verified_once = None
         last_action_result: dict | None = None
 
         while not stopping.is_set():
@@ -1395,13 +1598,22 @@ def main() -> int:
                 if code != 0:
                     service_status = "stopped"
 
+            if time.monotonic() >= next_backup:
+                try:
+                    backup = backup_config(cfg_path)
+                except OSError:
+                    backup = {"error": "Unable to save local configuration"}
+                next_backup = time.monotonic() + 60
+            pin = update_pin()
+            report = update_report() if pin else {}
             payload = {
                 "agent_version": AGENT_VERSION,
                 "haproxy_version": hav,
                 "config_version": current_version,
                 "config_hash": config_hash(current_content),
                 "service_status": service_status,
-                "metrics": {**collect_metrics(stats_addr), **certificates.snapshot()},
+                "deployment_failure": deployment_failure,
+                "metrics": {"update_pin": pin, "update_result": report, "agent_started_at": agent_started_at, "host": host_metrics(), "backup": backup, "target_validation": True, **collect_metrics(stats_addr), **certificates.snapshot()},
             }
             if last_action_result:
                 payload["last_action"] = last_action_result
@@ -1409,11 +1621,21 @@ def main() -> int:
             try:
                 reply = heartbeat(url, node_id, token, payload)
             except (urllib.error.URLError, OSError, ValueError) as exc:
+                verified_once = None
                 print(f"[agent] heartbeat error: {exc}", file=sys.stderr)
                 time.sleep(interval)
                 continue
 
+            deployment_failure = None
             last_action_result = None
+            if report.get("status") == "verifying" and reply.get("update_ack") == report.get("id"):
+                # Require two acknowledged heartbeats before releasing the fallback.
+                if verified_once == report["id"]:
+                    confirm_agent(report)
+                verified_once = report["id"]
+            elif (reply.get("agent_update") and not reply.get("action") and not reply.get("desired_config")
+                  and service_status == "running" and report.get("status") != "verifying"):
+                install_agent(reply["agent_update"])
             pending = reply.get("action")
             if pending:
                 print(f"[agent] action received: {pending.get('type')}")
@@ -1428,11 +1650,8 @@ def main() -> int:
                               reply.get("desired_config"),
                               current_version, current_content, reply.get("desired_files"))
 
-            if decision == "adopt":
-                current_version = reply["desired_version"]
-                print(f"[agent] config already current; adopted version {current_version}")
-
-            elif decision == "apply":
+            # A version must pass target validation even when its text is unchanged.
+            if decision in ("apply", "adopt"):
                 desired = reply["desired_config"]
                 if desired is None:
                     print("[agent] desired_config is None, skipping apply", file=sys.stderr)
@@ -1441,12 +1660,19 @@ def main() -> int:
                         if not acquired:
                             print("[agent] config apply postponed while certificate operation is active", file=sys.stderr)
                         else:
-                            ok, msg = apply_config_bundle(desired, reply.get("desired_files"), cfg_path, reload_cmd)
+                            try:
+                                backup_config(cfg_path)
+                            except OSError:
+                                ok, msg = False, "deployment blocked: local configuration backup failed"
+                            else:
+                                ok, msg = apply_config_bundle(desired, reply.get("desired_files"), cfg_path, reload_cmd)
+                            next_backup = 0
                             if ok:
                                 current_content = desired
                                 current_version = reply["desired_version"]
                                 print(f"[agent] {msg}; now at version {current_version}")
                             else:
+                                deployment_failure = {"version": reply["desired_version"], "message": msg[:800]}
                                 print(f"[agent] {msg}", file=sys.stderr)
 
             time.sleep(interval)

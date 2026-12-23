@@ -14,8 +14,8 @@ class Principal(BaseModel):
 
 
 class PrincipalInput(BaseModel):
-    name: str
-    role: str = "viewer"
+    name: str = Field(pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
+    role: str = Field(default="viewer", pattern=r"^(viewer|operator|admin)$")
 
 
 class PrincipalCreated(BaseModel):

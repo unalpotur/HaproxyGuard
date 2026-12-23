@@ -257,3 +257,19 @@ async def test_monitoring_api_roles_and_settings(db, client, session_factory, mo
     assert (await client.get("/api/monitoring/incidents?status=invalid", headers=viewer)).status_code == 422
     assert (await client.post("/api/alerts/channels", headers=viewer,
                              json={"name": "Ops", "type": "email", "url": "ops@test.test"})).status_code == 403
+
+
+async def test_deployment_notification_and_recovery(db, session_factory, monkeypatch):
+    monitor, calls, _ = await service(session_factory, monkeypatch)
+    dep = SimpleNamespace(status="failed", version=8, message="rolled back and verified: failed probe")
+    node = SimpleNamespace(name="lab", address="localhost", id="node-1", status="online",
+                           metrics={}, latest_deployment=dep)
+    def observations():
+        return node_observations([node], MonitoringSettings(), T)[0]
+    await monitor.tick(now=T, observations=observations())
+    await monitor.tick(now=T + timedelta(seconds=10), observations=observations())
+    assert len(calls) == 1 and "rolled back" in calls[0][1]
+    dep.status = "applied"
+    dep.version = 9
+    await monitor.tick(now=T + timedelta(seconds=20), observations=observations())
+    assert len(calls) == 2

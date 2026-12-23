@@ -101,6 +101,26 @@ def send(channel: AlertChannel, alerts: list[Alert], *, force: bool = False) -> 
                      min_severity=channel.min_severity)
         if channel.type == "email":
             return _send_email(channel, eligible)
+        if channel.type == "telegram":
+            token = os.environ.get("HG_TELEGRAM_BOT_TOKEN", "").strip()
+            if not token:
+                return ChannelSendResult(channel_id=channel.id, name=channel.name, ok=False,
+                                         sent=0, message="Telegram bot token is not configured")
+            sent = 0
+            try:
+                for alert in eligible:
+                    text = f"[{alert.severity.upper()}] {alert.title}\n{alert.detail}"
+                    data = json.dumps({"chat_id": channel.url, "text": text[:4000]}).encode()
+                    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
+                        data=data, headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=_TIMEOUT) as response:
+                        if json.load(response).get("ok") is not True:
+                            raise ValueError("Rejected")
+                    sent += 1
+                return ChannelSendResult(channel_id=channel.id, name=channel.name, ok=True, sent=sent)
+            except (OSError, ValueError, AttributeError):
+                return ChannelSendResult(channel_id=channel.id, name=channel.name, ok=False,
+                                         sent=sent, message="Telegram delivery failed")
         data = json.dumps(build_payload(channel, eligible)).encode()
         req = urllib.request.Request(
             channel.url, data=data, headers={"Content-Type": "application/json"})

@@ -13,7 +13,9 @@ import secrets
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, func, delete
+from ..orm import TrafficMinuteRow, AvailabilityRow
+from ..alerts.backend_health import update_traffic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..analyzer.rules import analyze
@@ -134,16 +136,58 @@ class ClusterRegistry:
                 return False
             return hmac.compare_digest(row.token_hash, _hash_token(token))
 
+    async def history(self, node_id: str, hours: int):
+        start = int(_now().timestamp() // 60) - hours * 60 + 1
+        row = TrafficMinuteRow
+        size = {1: 1, 24: 10, 168: 60}[hours]
+        bucket = (row.minute // size) * size
+        async with self._sf() as db:
+            samples = await db.execute(select(bucket, func.max(row.requests), func.max(row.sessions))
+                .where(row.node_id == node_id, row.minute >= start)
+                .group_by(bucket).order_by(bucket))
+            return [{"at": int(t) * 60, "requests": r, "sessions": c} for t, r, c in samples]
+
     async def heartbeat(self, node_id: str, payload) -> HeartbeatResult:
         async with self._sf() as db:
-            row = await db.get(ClusterNodeRow, node_id)
+            row = await db.get(ClusterNodeRow, node_id, with_for_update=True)
             if row is None:
                 raise KeyError(node_id)
             row.last_seen = _now()
+            minute = int(row.last_seen.timestamp() // 60)
+            if payload.service_status in ("running", "stopped"):
+                sample = await db.get(AvailabilityRow, (node_id, minute))
+                if sample is None:
+                    db.add(AvailabilityRow(node_id=node_id, minute=minute, running=payload.service_status == "running"))
+                elif payload.service_status == "stopped":
+                    sample.running = False
+            stats = payload.metrics.get("stat")
+            if isinstance(stats, list):
+                fronts = [r for r in stats if isinstance(r, dict) and r.get("svname") == "FRONTEND"]
+                def total(key):
+                    values = [str(r.get(key, "")) for r in fronts]
+                    if not values or not all(v.isascii() and v.isdigit() and len(v) <= 10 for v in values):
+                        return None
+                    value = sum(map(int, values))
+                    return value if value < 2**31 else None
+                req, sessions = total("req_rate"), total("scur")
+                if req is not None or sessions is not None:
+                    sample = await db.get(TrafficMinuteRow, (node_id, minute))
+                    if sample is None:
+                        db.add(TrafficMinuteRow(node_id=node_id, minute=minute, requests=req, sessions=sessions))
+                    else:
+                        if req is not None:
+                            sample.requests = max(sample.requests or 0, req)
+                        if sessions is not None:
+                            sample.sessions = max(sample.sessions or 0, sessions)
+            if getattr(self, "_cleaned_minute", None) != minute:
+                await db.execute(delete(TrafficMinuteRow).where(TrafficMinuteRow.minute <= minute - 10080))
+                await db.execute(delete(AvailabilityRow).where(AvailabilityRow.minute < minute - 44640))
+                self._cleaned_minute = minute
             if payload.agent_version is not None:
                 row.agent_version = payload.agent_version
             if payload.haproxy_version is not None:
                 row.haproxy_version = payload.haproxy_version
+            same_config = row.config_hash == payload.config_hash
             if payload.config_hash is not None:
                 row.config_hash = payload.config_hash
             if payload.metrics:
@@ -151,9 +195,13 @@ class ClusterRegistry:
                 # Keep their last read-only inventory until a new one arrives.
                 cached = row.metrics or {}
                 certificate_keys = ("certificates", "certificate_inventory_at", "certificate_inventory_error")
+                seen = update_traffic(cached, payload.metrics, row.last_seen.timestamp(), same_config)
                 row.metrics = {**{k: cached[k] for k in certificate_keys if k in cached
                                   and k not in payload.metrics and "certificates" not in payload.metrics},
                                **payload.metrics}
+                row.metrics.pop("traffic_seen", None)
+                if seen:
+                    row.metrics["traffic_seen"] = seen
             if getattr(payload, "service_status", None):
                 row.service_status = payload.service_status
             if getattr(payload, "last_action", None):
@@ -193,6 +241,25 @@ class ClusterRegistry:
                 for dep in result.scalars():
                     dep.status = "applied"
 
+            failure = getattr(payload, "deployment_failure", None)
+            if failure:
+                dep = await db.scalar(select(ClusterDeploymentRow).where(
+                    ClusterDeploymentRow.node_id == node_id,
+                    ClusterDeploymentRow.version == failure.version,
+                    ClusterDeploymentRow.status == "pending"))
+                if dep:
+                    dep.status = "failed"
+                    dep.message = failure.message
+                    if row.pending_version == failure.version:
+                        # Never retry rejected content or inherit its auxiliary files.
+                        previous = await db.scalar(select(ClusterDeploymentRow).where(
+                            ClusterDeploymentRow.node_id == node_id,
+                            ClusterDeploymentRow.version == row.applied_version,
+                            ClusterDeploymentRow.status == "applied"))
+                        row.pending_version = None
+                        row.desired_config = previous.config_content if previous else None
+                        row.desired_files = previous.config_files if previous else None
+
             # ── action result: clear pending action ──────────────────
             last_action = getattr(payload, "last_action", None)
             if (last_action and row.pending_action
@@ -200,6 +267,8 @@ class ClusterRegistry:
                 # Clear the action now that agent has reported result
                 row.pending_action = None
 
+            from .updates import dispatch
+            agent_update = await dispatch(db, row)
             await db.commit()
 
             behind = bool(row.desired_config) and (
@@ -207,6 +276,8 @@ class ClusterRegistry:
                 and (row.applied_version is None or row.applied_version < row.pending_version)
             )
             return HeartbeatResult(
+                update_ack=(agent_update or {}).get("ack"),
+                agent_update=agent_update if agent_update and "data" in agent_update else None,
                 desired_version=row.pending_version,
                 desired_config=row.desired_config if behind else None,
                 desired_files=row.desired_files if behind else None,
@@ -218,7 +289,17 @@ class ClusterRegistry:
     async def list_nodes(self) -> list[Node]:
         async with self._sf() as db:
             result = await db.execute(select(ClusterNodeRow).order_by(ClusterNodeRow.name))
-            return [_row_to_node(r, self._offline_after) for r in result.scalars()]
+            nodes = [_row_to_node(r, self._offline_after) for r in result.scalars()]
+            dep = ClusterDeploymentRow
+            ranked = select(dep.id, func.row_number().over(
+                partition_by=dep.node_id, order_by=(dep.created_at.desc(), dep.version.desc())
+            ).label("position")).subquery()
+            rows = await db.scalars(select(dep).join(ranked, dep.id == ranked.c.id)
+                                    .where(ranked.c.position == 1))
+            latest = {item.node_id: _row_to_deployment(item) for item in rows}
+            for node in nodes:
+                node.latest_deployment = latest.get(node.id)
+            return nodes
 
     async def get(self, node_id: str) -> Node | None:
         async with self._sf() as db:
@@ -264,7 +345,7 @@ class ClusterRegistry:
         targets = await self.select(node_ids, selector)
         files = files or None
 
-        validation = validate(content) if validate_config else None
+        validation = None
         findings = analyze(parse_config(content))
         summary: dict[str, int] = {}
         for f in findings:
@@ -272,10 +353,13 @@ class ClusterRegistry:
 
         async with self._sf() as db:
             for nid in targets:
-                row = await db.get(ClusterNodeRow, nid)
+                row = await db.get(ClusterNodeRow, nid, with_for_update=True)
                 if row is None:
                     continue
-                if validation is not None and validation.ran and not validation.ok:
+                legacy_check = validate_config and not (row.metrics or {}).get("target_validation")
+                if legacy_check and validation is None:
+                    validation = validate(content)
+                if legacy_check and validation.ran and not validation.ok:
                     dep_row = ClusterDeploymentRow(
                         id="dep_" + uuid.uuid4().hex[:10], node_id=nid, version=0,
                         config_hash=config_hash(content), status="failed",
@@ -286,22 +370,7 @@ class ClusterRegistry:
                     db.add(dep_row)
                     result.skipped.append(nid)
                     continue
-                row.version_counter += 1
-                version = row.version_counter
-                effective_files = {path: data for path, data in (row.desired_files or {}).items()
-                                   if data is not None}
-                effective_files.update(files or {})
-                row.desired_config = (content or "").rstrip("\n") + "\n"
-                row.desired_files = effective_files
-                row.pending_version = version
-                dep_row = ClusterDeploymentRow(
-                    id="dep_" + uuid.uuid4().hex[:10], node_id=nid, version=version,
-                    config_hash=config_hash(content), status="pending",
-                    created_at=_now(), findings_summary=summary,
-                    config_content=content,
-                    config_files=effective_files,
-                )
-                db.add(dep_row)
+                dep_row = queue_deployment(db, row, content, files, summary)
                 result.deployments.append(_row_to_deployment(dep_row))
             await db.commit()
         return result
@@ -318,6 +387,7 @@ class ClusterRegistry:
                 .where(ClusterDeploymentRow.node_id == node_id)
                 .where(ClusterDeploymentRow.config_content.isnot(None))
                 .where(ClusterDeploymentRow.version > 0)
+                .where(ClusterDeploymentRow.status != "failed")
                 .order_by(ClusterDeploymentRow.version.desc())
                 .limit(2)
             )
@@ -398,3 +468,23 @@ class ClusterRegistry:
                 hashes.add(n.config_hash)
         ov.distinct_config_hashes = len(hashes)
         return ov
+
+
+def queue_deployment(db, row, content, files, summary):
+    row.version_counter += 1
+    version = row.version_counter
+    effective_files = {path: data for path, data in (row.desired_files or {}).items()
+                       if data is not None}
+    effective_files.update(files or {})
+    row.desired_config = (content or "").rstrip("\n") + "\n"
+    row.desired_files = effective_files
+    row.pending_version = version
+    dep_row = ClusterDeploymentRow(
+        id="dep_" + uuid.uuid4().hex[:10], node_id=row.id, version=version,
+        config_hash=config_hash(content), status="pending",
+        created_at=_now(), findings_summary=summary,
+        config_content=content,
+        config_files=effective_files,
+    )
+    db.add(dep_row)
+    return dep_row

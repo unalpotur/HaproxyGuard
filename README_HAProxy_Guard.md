@@ -16,6 +16,28 @@ It combines:
 
 into a single interface.
 
+## Local quickstart
+
+Install Docker with Compose v2 and Python 3.10 or later. From the repository root run
+
+```bash
+python3 scripts/quickstart.py
+```
+
+On Windows use `py -3 scripts/quickstart.py` with Docker Desktop running Linux containers.
+The first build can take several minutes. Open the printed loopback URL and choose
+**Setup → Connect to servers**. Copy only the value of `HG_ADMIN_KEY` from
+`.hg-quickstart/.env` into the access key field. Use a trusted browser profile.
+The wizard verifies the key before saving it in browser storage. Select a server
+or use **Add a server** to open Cluster. Verify its SSH host key before enrollment.
+
+Quickstart uses a separate Compose project named `hg-quickstart`, its own PostgreSQL
+volume and two free loopback ports. Keep the generated file private and retain it
+between runs. Run `python3 scripts/quickstart.py --stop` to stop the instance
+without deleting data. Run the original command again to restart it.
+The loopback address is for local use. Remote agents need a reachable protected
+endpoint or a tunnel to the API. Use the regular deployment for a shared installation.
+
 ## Features
 
 ### Dashboard

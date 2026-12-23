@@ -43,7 +43,7 @@ class AlertChannel(BaseModel):
 
 class ChannelInput(BaseModel):
     name: str = Field(min_length=1, max_length=128)
-    type: Literal["webhook", "slack", "email"] = "webhook"
+    type: Literal["webhook", "slack", "email", "telegram"] = "webhook"
     url: str = Field(min_length=1, max_length=4096)
     min_severity: Literal["critical", "high", "medium", "low", "info"] = "high"
 
@@ -53,7 +53,10 @@ class ChannelInput(BaseModel):
         self.url = self.url.strip()
         if not self.name or any(c in self.url for c in "\r\n"):
             raise ValueError("a channel name and a single-line destination are required")
-        if self.type == "email":
+        if self.type == "telegram":
+            if not re.fullmatch(r"-?[0-9]{1,20}|@[A-Za-z0-9_]{5,32}", self.url):
+                raise ValueError("Use a Telegram chat ID or @channel")
+        elif self.type == "email":
             recipients = [s.strip() for s in self.url.split(",")]
             if len(recipients) > 50 or not all(re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", s) for s in recipients):
                 raise ValueError("email destination must contain valid comma-separated addresses")

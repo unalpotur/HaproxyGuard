@@ -10,7 +10,19 @@ NodeStatus = str  # online | offline | pending
 SSH_HOST_PATTERN = r"^[A-Za-z0-9:][A-Za-z0-9.:%_-]*$"
 
 
+class Deployment(BaseModel):
+    id: str
+    node_id: str
+    version: int
+    config_hash: str
+    status: str  # pending | applied | failed
+    created_at: datetime
+    message: str = ""
+    findings_summary: dict[str, int] = Field(default_factory=dict)
+
+
 class Node(BaseModel):
+    latest_deployment: Deployment | None = None
     id: str
     name: str
     address: str
@@ -31,11 +43,13 @@ class Node(BaseModel):
 
 
 class EnrollInput(BaseModel):
-    name: str
-    address: str
+    # Name/address are optional: for an SSH enrollment the host itself is used.
+    name: str | None = None
+    address: str | None = None
     labels: dict[str, str] = Field(default_factory=dict)
     ssh_host: str | None = Field(default=None, pattern=SSH_HOST_PATTERN)
     ssh_user: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_-]*[$]?$")
+    # Optional. Without it the agent is installed with SSH key auth (sudo -n for non-root).
     ssh_password: str | None = None
     auto_deploy: bool = False
     manage_mode: Literal["auto", "systemd", "docker"] = "auto"
@@ -48,10 +62,16 @@ class EnrollInput(BaseModel):
     @model_validator(mode="after")
     def default_ssh_host(self):
         if self.auto_deploy and self.ssh_host is None:
-            host = self.address.strip()
+            host = (self.address or "").strip()
             if not re.fullmatch(SSH_HOST_PATTERN, host):
                 raise ValueError("Address must be a valid SSH hostname or IP for auto-install")
             self.ssh_host = host
+        if self.address is None:
+            if self.ssh_host is None:
+                raise ValueError("ssh_host or address is required")
+            self.address = self.ssh_host
+        if not self.name:
+            self.name = self.address
         return self
 
 
@@ -59,16 +79,6 @@ class EnrollResponse(BaseModel):
     node: Node
     token: str  # shown once; the server only stores a hash
 
-
-class Deployment(BaseModel):
-    id: str
-    node_id: str
-    version: int
-    config_hash: str
-    status: str  # pending | applied | failed
-    created_at: datetime
-    message: str = ""
-    findings_summary: dict[str, int] = Field(default_factory=dict)
 
 
 class DeployInput(BaseModel):
@@ -99,7 +109,13 @@ class DeployCheck(BaseModel):
     findings_summary: dict[str, int] = Field(default_factory=dict)
 
 
+class DeploymentFailure(BaseModel):
+    version: int = Field(gt=0)
+    message: str = Field(max_length=800)
+
+
 class HeartbeatInput(BaseModel):
+    deployment_failure: DeploymentFailure | None = None
     agent_version: str | None = None
     haproxy_version: str | None = None
     config_version: int | None = None  # version the agent currently runs
@@ -110,6 +126,8 @@ class HeartbeatInput(BaseModel):
 
 
 class HeartbeatResult(BaseModel):
+    update_ack: str | None = None
+    agent_update: dict | None = None
     desired_version: int | None = None
     desired_config: str | None = None  # populated only when the agent is behind
     desired_files: dict | None = None  # path -> base64; null value removes a previously managed file

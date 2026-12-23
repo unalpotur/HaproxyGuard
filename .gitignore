@@ -35,3 +35,8 @@ build/
 !.taste-skill/direction.json
 graphify-out/cache/
 graphify-out/.graphify_root
+
+# Site-specific signed agent artifacts
+/scripts/agent-release.json
+/scripts/agent-release.pem
+/scripts/agent-release.key

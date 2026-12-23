@@ -180,6 +180,13 @@ class ClusterNodeRow(Base):
     )
 
 
+class AgentUpdateRow(Base):
+    __tablename__ = "agent_updates"
+    node_id: Mapped[str] = mapped_column(String(64), ForeignKey("cluster_nodes.id", ondelete="CASCADE"), primary_key=True)
+    automatic: Mapped[bool] = mapped_column(Boolean, default=False)
+    history: Mapped[list] = mapped_column(_JSON, default=list)
+
+
 class ClusterDeploymentRow(Base):
     __tablename__ = "cluster_deployments"
 
@@ -260,3 +267,46 @@ class NotificationDeliveryRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class TrafficMinuteRow(Base):
+    __tablename__ = "traffic_minutes"
+    node_id: Mapped[str] = mapped_column(ForeignKey("cluster_nodes.id", ondelete="CASCADE"), primary_key=True)
+    minute: Mapped[int] = mapped_column(Integer, primary_key=True)
+    requests: Mapped[int | None] = mapped_column(Integer)
+    sessions: Mapped[int | None] = mapped_column(Integer)
+
+
+class BackendPolicyRow(Base):
+    __tablename__ = "backend_policies"
+    node_id: Mapped[str] = mapped_column(ForeignKey("cluster_nodes.id", ondelete="CASCADE"), primary_key=True)
+    pool: Mapped[str] = mapped_column(String(256), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(16))
+    until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    muted: Mapped[bool] = mapped_column(Boolean)
+    mute_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    actor: Mapped[str] = mapped_column(String(128))
+
+
+class AvailabilityRow(Base):
+    __tablename__ = "service_minutes"
+    node_id: Mapped[str] = mapped_column(ForeignKey("cluster_nodes.id", ondelete="CASCADE"), primary_key=True)
+    minute: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    running: Mapped[bool] = mapped_column(Boolean)
+
+
+class RolloutRow(Base):
+    __tablename__ = "config_rollouts"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    created: Mapped[int] = mapped_column(Integer)
+    due: Mapped[int] = mapped_column(Integer, index=True)
+    actor: Mapped[str] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(32))
+    reason: Mapped[str] = mapped_column(String(96), default="")
+    content: Mapped[str] = mapped_column(Text)
+    files: Mapped[dict] = mapped_column(_JSON)
+    digest: Mapped[str] = mapped_column(String(32))
+    targets: Mapped[list] = mapped_column(_JSON)
+    batch: Mapped[int] = mapped_column(Integer)
+    pause: Mapped[int] = mapped_column(Integer)
+    steps: Mapped[list] = mapped_column(_JSON, default=list)

@@ -192,6 +192,7 @@ export interface AssistantReport {
 }
 
 export interface ClusterNode {
+  latest_deployment?: ClusterDeployment | null
   id: string
   name: string
   address: string
@@ -402,8 +403,8 @@ export const assistantAnalyze = (content: string, logs: string, use_llm: boolean
     node_id: scope?.nodeId ?? null, include_metrics: scope?.includeMetrics ?? false,
   })
 
-export const clusterNodes = async (): Promise<ClusterNode[]> => {
-  const res = await fetch('/api/cluster/nodes', { headers: authHeaders() })
+export const clusterNodes = async (key = getApiKey(), signal?: AbortSignal): Promise<ClusterNode[]> => {
+  const res = await fetch('/api/cluster/nodes', { headers: key ? { 'X-API-Key': key } : {}, signal })
   if (!res.ok) throw new Error(`/api/cluster/nodes failed: ${res.status}`)
   return res.json()
 }
@@ -414,10 +415,16 @@ export const clusterOverview = async (): Promise<ClusterOverview> => {
   return res.json()
 }
 
-export const clusterEnroll = (name: string, address: string, labels: Record<string, string>,
-  sshHost?: string, sshUser?: string, sshPassword?: string, autoDeploy?: boolean, manageMode?: string) =>
-  postJson<EnrollResponse>('/api/cluster/nodes',
-    { name, address, labels, ssh_host: sshHost, ssh_user: sshUser, ssh_password: sshPassword, auto_deploy: autoDeploy, manage_mode: manageMode })
+export interface EnrollRequest {
+  name?: string; address?: string; labels?: Record<string, string>
+  sshHost?: string; sshUser?: string; sshPassword?: string; autoDeploy?: boolean; manageMode?: string
+}
+export const clusterEnroll = (req: EnrollRequest) =>
+  postJson<EnrollResponse>('/api/cluster/nodes', {
+    name: req.name, address: req.address, labels: req.labels ?? {},
+    ssh_host: req.sshHost, ssh_user: req.sshUser, ssh_password: req.sshPassword,
+    auto_deploy: req.autoDeploy ?? false, manage_mode: req.manageMode,
+  })
 
 export const clusterDeploy = (content: string, node_ids: string[], validate_config: boolean,
   files: Record<string, string> = {}) =>
@@ -486,7 +493,7 @@ export const nodeAction = (nodeId: string, actionType: string, params: Record<st
 /** Read-only agent operations; never fall back to the control plane's files. */
 const nodeReadQueue = new Map<string, Promise<string>>()
 
-export function readNodeAction(nodeId: string, type: 'config-bundle' | 'cert-list', signal?: AbortSignal): Promise<string> {
+export function readNodeAction(nodeId: string, type: 'config-bundle' | 'cert-list' | 'config-get', signal?: AbortSignal): Promise<string> {
   const previous = nodeReadQueue.get(nodeId) ?? Promise.resolve('')
   const current = previous.catch(() => '').then(() => performNodeRead(nodeId, type, signal))
   nodeReadQueue.set(nodeId, current)
@@ -495,7 +502,7 @@ export function readNodeAction(nodeId: string, type: 'config-bundle' | 'cert-lis
   return current
 }
 
-async function performNodeRead(nodeId: string, type: 'config-bundle' | 'cert-list', signal?: AbortSignal): Promise<string> {
+async function performNodeRead(nodeId: string, type: 'config-bundle' | 'cert-list' | 'config-get', signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted()
   const path = `/api/cluster/nodes/${encodeURIComponent(nodeId)}`
   const queued = await postJson<{ after: number }>(`${path}/action`, { type, params: {} }, signal)
@@ -633,3 +640,103 @@ export const removeMonitoringSilence = (id: string) =>
   monitoringJson<{ removed: string }>(`/api/monitoring/silences/${encodeURIComponent(id)}`, 'DELETE')
 export const monitoringDeliveries = (limit = 100) =>
   getJson<MonitoringDelivery[]>(`/api/monitoring/deliveries?limit=${limit}`)
+
+export interface TrafficPoint { at: number; requests: number | null; sessions: number | null }
+export const trafficHistory = (id: string, hours: number, signal: AbortSignal) =>
+  getJson<TrafficPoint[]>(`/api/cluster/nodes/${encodeURIComponent(id)}/traffic?hours=${hours}`, signal)
+
+export type BackendMode = 'normal' | 'maintenance' | 'ignored'
+export interface BackendPolicy {
+  pool: string
+  mode: BackendMode
+  until: string | null
+  muted: boolean
+  mute_until: string | null
+}
+export interface BackendState extends Omit<BackendPolicy, 'pool'> {
+  name: string
+  status: 'healthy' | 'down' | 'degraded' | 'unknown'
+  traffic: boolean
+  members: number
+  down: string[]
+}
+export const backendStates = (id: string, signal: AbortSignal) =>
+  getJson<BackendState[]>(`/api/monitoring/backends/${encodeURIComponent(id)}`, signal)
+export const saveBackendPolicy = (id: string, body: BackendPolicy) =>
+  monitoringJson<BackendState[]>(`/api/monitoring/backends/${encodeURIComponent(id)}`, 'PUT', body)
+
+export interface AgentOverview {
+  version: string | null
+  digest: string | null
+  admin: boolean
+  agents: {
+    id: string
+    version: string | null
+    capable: boolean
+    automatic: boolean
+    ready: boolean
+    history: { id: string; at: number; status: string; previous: string; version: string; automatic: boolean }[]
+  }[]
+}
+
+export async function agentUpdates(signal?: AbortSignal): Promise<AgentOverview> {
+  const response = await fetch('/api/cluster/agent-updates', { headers: authHeaders(), signal, cache: 'no-store' })
+  if (!response.ok) throw new Error(String(response.status))
+  return response.json()
+}
+
+export async function updateAgents(ids: string[], digest: string | null, automatic?: boolean) {
+  const response = await fetch('/api/cluster/agent-updates', {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ ids, digest, automatic }), signal: AbortSignal.timeout(15000),
+  })
+  if (!response.ok) throw new Error(String(response.status))
+}
+
+export const listAccounts = () => getJson<Principal[]>('/api/auth/principals')
+export const issueAccount = (account: Principal) => postJson<{ token: string }>('/api/auth/principals', account)
+export const configureMfa = (action: string, password: string, code: string) =>
+  postJson<{ key?: string; recovery?: string[]; enabled?: boolean }>('/api/session/mfa', { action, password, code })
+export const sessionSecurity = () => getJson<{ setup: boolean; mfa: boolean; authenticated: boolean }>('/api/session')
+export async function changeAccount(account: Principal, remove: boolean) {
+  const res = await fetch('/api/auth/principals/' + encodeURIComponent(account.name), {
+    method: remove ? 'DELETE' : 'PATCH', headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: remove ? undefined : JSON.stringify(account),
+  })
+  if (!res.ok) throw await responseError(res, 'Account')
+}
+
+export interface RolloutPlan {
+  id: string; actor: string; due: number; digest: string; status: string; reason: string
+  steps: { node: string; version: number }[]; targets: { name: string; id: string }[]
+}
+export interface AvailabilityReport {
+  start: number; end: number; hours: number; goal: number
+  rows: { id: string; name: string; address: string; up: number; down: number; missing: number; availability: number | null; verdict: string }[]
+}
+export interface MaintenanceInfo {
+  enabled: boolean; busy: boolean; staged?: string; version?: string; checked: number
+  last?: { action: string; result: string; at: number; target: string }
+  nodes: { address: string; installed?: string; candidate?: string; available?: boolean; error?: boolean }[]
+}
+const ops = '/api/operations/'
+export const listPlans = () => getJson<RolloutPlan[]>(ops+'plans')
+export const schedulePlan = (body: object) => postJson<RolloutPlan>(ops+'plans',body)
+export async function cancelPlan(id: string) {
+  const response = await fetch(ops+'plans/'+encodeURIComponent(id), { method: 'DELETE', headers: authHeaders() })
+  if (!response.ok) throw await responseError(response, 'Cancel')
+}
+export const compareConfigs = (left: string, right: string) => postJson<{diff:string}>(ops+'compare',{left,right})
+export const maintenanceStatus = () => getJson<MaintenanceInfo>(ops+'maintenance')
+export const queueMaintenance = (action: string, target='',version='') => postJson(ops+'maintenance',{action,target,version})
+export const availability = (hours: number, goal: number) => getJson<AvailabilityReport>(ops+'report?hours='+hours+'&goal='+goal)
+export async function exportAvailability(report: AvailabilityReport, kind: 'pdf'|'xlsx', lang: string) {
+  const url=ops+'report?hours='+report.hours+'&goal='+report.goal+'&kind='+kind+'&lang='+lang
+  const response=await fetch(url,{headers:authHeaders()})
+  if (!response.ok) throw await responseError(response,'Report')
+  const link=document.createElement('a')
+  link.href=URL.createObjectURL(await response.blob())
+  link.download='haproxy-sla-'+report.hours+'h.'+kind
+  link.click()
+  setTimeout(()=>URL.revokeObjectURL(link.href),30000)
+}

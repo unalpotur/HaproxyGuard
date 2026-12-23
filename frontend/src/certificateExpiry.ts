@@ -38,14 +38,19 @@ export function certificateExpiry(cert: NodeCert, now = Date.now()): ExpiryCerti
   return { ...cert, expiresAt, daysLeft, status, dateOnly }
 }
 
-export function expiryDate(cert: ExpiryCertificate): string {
-  if (cert.expiresAt === null) return 'Unavailable'
-  return new Intl.DateTimeFormat(undefined, cert.dateOnly
+export function expiryDate(cert: ExpiryCertificate, lang = 'en'): string {
+  if (cert.expiresAt === null) return lang === 'tr' ? 'Veri yok' : 'Unavailable'
+  return new Intl.DateTimeFormat(lang === 'tr' ? 'tr-TR' : 'en-GB', cert.dateOnly
     ? { dateStyle: 'medium', timeZone: 'UTC' }
     : { dateStyle: 'medium', timeStyle: 'short' }).format(cert.expiresAt)
 }
 
-export function remainingTime(cert: ExpiryCertificate): string {
+export function remainingTime(cert: ExpiryCertificate, lang = 'en'): string {
+  if (lang === 'tr') {
+    if (cert.daysLeft === null) return 'Bilinmiyor'
+    if (cert.status === 'expired') return cert.daysLeft === 0 ? 'Son 24 saatte doldu' : Math.abs(cert.daysLeft) + ' gün önce doldu'
+    return cert.daysLeft === 0 ? 'Bugün doluyor' : cert.daysLeft + ' gün kaldı'
+  }
   if (cert.daysLeft === null) return 'Unknown'
   if (cert.status === 'expired') {
     const days = Math.abs(cert.daysLeft)

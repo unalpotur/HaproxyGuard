@@ -19,6 +19,9 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from ..db import AsyncSessionLocal
+from ..orm import ClusterNodeRow, BackendPolicyRow
+from .backend_health import (backend_view, hidden, muted, policies,
+                             pools, recent_traffic)
 from ..orm import (AlertChannelRow, IncidentRow, MonitoringSettingsRow,
                    NotificationDeliveryRow, SilenceRow)
 from ..parser.parser import parse_config
@@ -81,6 +84,18 @@ def _certificate_observation(cert: dict, node_id: str | None, settings: Monitori
 
 def stat_observations(rows: list[dict], node_id: str | None, name: str) -> list[Observation]:
     result = []
+    groups = pools(rows)
+    for pool, group in groups.items():
+        status = group["status"]
+        if status == "unknown":
+            continue
+        members = ", ".join(group["down"])
+        detail = f"{name}: {pool} is {status}"
+        if members:
+            detail += f". Unavailable members: {members}"
+        result.append(Observation("backend_pool", f"{pool}/BACKEND", status != "healthy",
+            f"Backend {status.upper()}: {pool}", detail,
+            severity="critical" if status == "down" else "high", node_id=node_id))
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -92,13 +107,14 @@ def stat_observations(rows: list[dict], node_id: str | None, name: str) -> list[
         # MAINT/DRAIN/no-check/missing are unknown/intentional, never healthy.
         if not status.startswith(("UP", "DOWN")):
             continue
-        is_pool = member == "BACKEND"
+        if member == "BACKEND" or groups.get(pool, {}).get("status") != "unknown":
+            continue
         result.append(Observation(
-            "backend_pool" if is_pool else "backend_server", f"{pool}/{member}",
+            "backend_server", f"{pool}/{member}",
             status.startswith("DOWN"),
-            f"{'Backend pool' if is_pool else 'Backend server'} DOWN: {pool}" + ("" if is_pool else f"/{member}"),
+            f"Backend server DOWN: {pool}/{member}",
             f"{name}: {pool}/{member} reports {status}" + (f" ({row['check_status']})" if row.get("check_status") else ""),
-            severity="critical" if is_pool else "high", node_id=node_id))
+            severity="high", node_id=node_id))
     return result
 
 
@@ -126,6 +142,27 @@ def node_observations(nodes, settings: MonitoringSettings, now: datetime):
             stats_fresh = isinstance(stamp, (int, float)) and 0 <= now.timestamp() - stamp <= max(90, settings.poll_interval_seconds * 3)
         if isinstance(stats, list) and not metrics.get("error") and stats_fresh:
             result.extend(stat_observations(stats, node.id, node.name))
+            for name, group in pools(stats).items():
+                if group["status"] == "unknown":
+                    continue
+                active = group["status"] == "down" and recent_traffic(metrics, name, now)
+                result.append(Observation("backend_traffic", name, active,
+                    f"Traffic to unavailable backend: {name}",
+                    f"{node.name}: {name} " + ("received traffic while down" if active else "no longer has a traffic warning"),
+                    severity="critical", node_id=node.id))
+        deployment = getattr(node, "latest_deployment", None)
+        if deployment and deployment.status != "pending":
+            failed = deployment.status == "failed"
+            outcome = "Deployment failed" if failed else "Deployment applied"
+            if failed and deployment.message.startswith("rolled back and verified"):
+                outcome = "Deployment rolled back"
+            elif failed and deployment.message.startswith("ROLLBACK FAILED"):
+                outcome = "Automatic rollback failed"
+            result.append(Observation(
+                "deployment", node.id, failed, f"{outcome}: {node.name}",
+                f"Version {deployment.version} on {node.name}. See Cluster for details.",
+                severity="critical" if outcome == "Automatic rollback failed" else "high",
+                node_id=node.id, tier=str(deployment.version)))
         renewal = metrics.get("certificate_renewal")
         if isinstance(renewal, dict) and renewal.get("enabled") and renewal.get("last_checked"):
             error = str(renewal.get("last_error") or "")
@@ -209,11 +246,42 @@ class MonitoringService:
         self._wake.set()
         return settings
 
+    async def backend_states(self, node):
+        async with self.sf() as db:
+            now = now_utc()
+            return backend_view(node, await policies(db, now), now)
+
+    async def set_backend_policy(self, node, body, actor):
+        async with self.sf() as db:
+            row = await db.get(BackendPolicyRow, (node.id, body.pool))
+            if not row and body.pool not in pools(node.metrics.get("stat")):
+                raise KeyError(body.pool)
+            if body.mode == "normal" and not body.muted:
+                if row:
+                    await db.delete(row)
+            else:
+                await db.merge(BackendPolicyRow(node_id=node.id, **body.model_dump(), actor=actor))
+            await db.commit()
+        self._wake.set()
+        return await self.backend_states(node)
+
+    async def _filters(self, db, now):
+        grouped = set()
+        for nid, metrics in await db.execute(select(ClusterNodeRow.id, ClusterNodeRow.metrics)):
+            for name, group in pools((metrics or {}).get("stat")).items():
+                if group["status"] != "unknown":
+                    grouped.add((nid, name))
+        grouped.update((None, t.split("/", 1)[0]) for t in await db.scalars(
+            select(IncidentRow.target).where(IncidentRow.node_id.is_(None), IncidentRow.kind == "backend_pool")))
+        return await policies(db, now), grouped
+
     async def status(self):
         settings = await self.settings()
         async with self.sf() as db:
             row = await db.get(MonitoringSettingsRow, 1)
-            active = await db.scalar(select(func.count()).select_from(IncidentRow).where(IncidentRow.status == "firing"))
+            rules, grouped = await self._filters(db, now_utc())
+            active = sum(not hidden(item, rules, grouped) for item in await db.scalars(
+                select(IncidentRow).where(IncidentRow.status == "firing")))
             queued = await db.scalar(select(func.count()).select_from(NotificationDeliveryRow).where(NotificationDeliveryRow.status.in_(["pending", "sending"])))
             return MonitoringStatus(running=settings.enabled and self._task is not None and not self._task.done(),
                                     last_run=utc(row.last_run) if row else None,
@@ -223,10 +291,12 @@ class MonitoringService:
 
     async def incidents(self, status: str | None = None, limit: int = 100):
         async with self.sf() as db:
-            query = select(IncidentRow).order_by(IncidentRow.last_seen.desc()).limit(limit)
+            rules, grouped = await self._filters(db, now_utc())
+            query = select(IncidentRow).order_by(IncidentRow.last_seen.desc())
             if status:
                 query = query.where(IncidentRow.status == status)
-            return [_model(Incident, row) for row in (await db.scalars(query)).all()]
+            return [_model(Incident, row) for row in await db.scalars(query)
+                    if row.status == "resolved" or not hidden(row, rules, grouped)][:limit]
 
     async def acknowledge(self, incident_id: str, acknowledged: bool, actor: str):
         async with self.sf() as db:
@@ -352,8 +422,8 @@ class MonitoringService:
                    and (s.node_id is None or s.node_id == row.node_id)
                    and (s.kind is None or s.kind == row.kind) for s in silences)
 
-    async def _enqueue(self, db, row, channels, event, event_key, now, *, silences, offline):
-        if row.acknowledged or self._silenced(row, silences, now):
+    async def _enqueue(self, db, row, channels, event, event_key, now, *, silences, offline, rules):
+        if row.acknowledged or self._silenced(row, silences, now) or muted(row, rules):
             return
         if row.node_id in offline and row.kind != "node_offline":
             return
@@ -392,7 +462,11 @@ class MonitoringService:
         async with self.sf() as db:
             channels = list((await db.scalars(select(AlertChannelRow))).all())
             silences = list((await db.scalars(select(SilenceRow).where(SilenceRow.ends_at > now))).all())
+            rules, grouped = await self._filters(db, now)
             for observation in observations:
+                excluded = hidden(observation, rules, grouped)
+                if excluded and observation.active:
+                    continue
                 row = await db.scalar(select(IncidentRow).where(IncidentRow.fingerprint == observation.fingerprint))
                 if row and (now - utc(row.last_seen)).total_seconds() > max(10, settings.poll_interval_seconds * 2):
                     # Unknown telemetry breaks consecutive failure/recovery
@@ -409,10 +483,10 @@ class MonitoringService:
                         was_firing = row.status == "firing"
                         row.status = "resolved"
                         row.resolved_at = now
-                        if was_firing:
+                        if was_firing and not excluded:
                             row.detail = observation.detail
                             await self._enqueue(db, row, channels, "resolved", "resolved", now,
-                                                silences=silences, offline=offline)
+                                                silences=silences, offline=offline, rules=rules)
                     continue
                 if row is None:
                     row = IncidentRow(id="inc_" + uuid.uuid4().hex,
@@ -453,13 +527,13 @@ class MonitoringService:
                 # Reconcile the initial event on every scan: new channels and
                 # expired silences can receive it without duplicate deliveries.
                 await self._enqueue(db, row, channels, "firing", f"firing:{row.tier}:{row.severity}", now,
-                                    silences=silences, offline=offline)
+                                    silences=silences, offline=offline, rules=rules)
                 if changed_tier:
                     row.last_notified = now
                 elif row.last_notified and (now - utc(row.last_notified)).total_seconds() >= settings.repeat_interval_seconds:
                     slot = int((now - utc(row.first_seen)).total_seconds() // settings.repeat_interval_seconds)
                     await self._enqueue(db, row, channels, "reminder", f"reminder:{slot}", now,
-                                        silences=silences, offline=offline)
+                                        silences=silences, offline=offline, rules=rules)
             await db.commit()
 
     async def deliver_pending(self, now, offline):
@@ -480,14 +554,15 @@ class MonitoringService:
                 channel_row = await db.get(AlertChannelRow, row.channel_id)
                 silences = list((await db.scalars(select(SilenceRow).where(SilenceRow.ends_at > now))).all())
                 stale = incident is None or (row.event != "resolved" and incident.status != "firing")
-                muted = incident is not None and (incident.acknowledged or self._silenced(incident, silences, now)
+                rules, grouped = await self._filters(db, now)
+                suppressed = incident is not None and (hidden(incident, rules, grouped) or muted(incident, rules) or incident.acknowledged or self._silenced(incident, silences, now)
                     or (incident.node_id in offline and incident.kind != "node_offline"))
                 if stale or channel_row is None:
                     row.status = "suppressed"
                     row.last_error = "Incident recovered or destination removed before delivery"
                     await db.commit()
                     continue
-                if muted:
+                if suppressed:
                     row.next_attempt = now + timedelta(seconds=30)
                     await db.commit()
                     continue

@@ -1,3 +1,5 @@
+import AccessSettings from './AccessSettings'
+import { translate } from './i18n'
 import { useEffect, useState } from 'react'
 import {
   fetchSecurityCatalog, generateSecurity, securityPosture,
@@ -41,15 +43,15 @@ export default function SecurityPanel({ config }: { config: string }) {
 
   return (
     <div className="sec-panel">
+      <AccessSettings />
       {error && <p className="error">{error}</p>}
 
-      <h4>Security posture</h4>
+      <h4>{translate("Security posture")}</h4>
       <div className="sec-actions">
-        <button onClick={scan} disabled={busy}>Assess current config</button>
+        <button onClick={scan} disabled={busy}>{translate("Assess current config")}</button>
         {posture && (
           <span className="score" style={{ background: scoreColor(posture.score) }}>
-            {posture.score}/100 · {posture.present_count}/{posture.total} controls
-          </span>
+            {posture.score}/100 · {posture.present_count}/{posture.total} {translate("controls")} </span>
         )}
       </div>
       {posture && (
@@ -69,13 +71,13 @@ export default function SecurityPanel({ config }: { config: string }) {
         </div>
       )}
 
-      <h4>Generate hardening preset</h4>
+      <h4>{translate("Generate hardening preset")}</h4>
       <div className="sec-actions">
         <select value={preset} onChange={(e) => setPreset(e.target.value)}>
           {cat?.presets.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>
-        <button onClick={generate} disabled={busy}>Generate snippet</button>
-        {gen && <button onClick={copy}>{copied ? 'Copied ✓' : 'Copy'}</button>}
+        <button onClick={generate} disabled={busy}>{translate("Generate snippet")}</button>
+        {gen && <button onClick={copy}>{copied ? translate("Copied ✓") : translate("Copy")}</button>}
       </div>
       {cat && (
         <p className="preset-desc">

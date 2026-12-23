@@ -1,3 +1,4 @@
+import { translate } from './i18n'
 import { useMemo, useState } from 'react'
 
 // A section-preserving HAProxy config builder. It models the parts people edit
@@ -24,13 +25,13 @@ interface Section {
 }
 
 const HELP = {
-  kind: 'frontend: istemcilerin bağlandığı giriş. backend: sunucu havuzu. listen: ikisi bir arada (ör. stats sayfası). global/defaults: genel ayarlar.',
-  bind: 'Dinlenecek adres:port ve seçenekleri. Örn: *:80  ·  *:443 ssl crt /etc/haproxy/certs/site.pem',
-  balance: 'Yük dağıtımı: roundrobin sırayla, leastconn en az meşgule, source aynı istemciyi aynı sunucuya.',
-  server: 'Havuzdaki gerçek sunucu. Ad, adres (ip:port) ve seçenekler (ör. check). Örn: app1 · 10.0.0.5:8080 · check',
-  defaultBackend: 'Hiçbir kurala uymayan trafiğin gideceği varsayılan havuz.',
-  rule: 'Yola göre yönlendirme: /api ile başlayanları seçtiğin havuza gönderir (acl + use_backend üretir).',
-  rest: 'Bu bölümün formda modellenmeyen tüm diğer satırları (timeout, option, http-request, map ile use_backend, stats, vb.). Aynen korunur ve yeniden yazılır — istersen elle düzenleyebilirsin.',
+  kind: 'A frontend accepts connections. A backend groups servers. A listen section combines both.',
+  bind: 'Listening address, port and TLS options. Example: *:443 ssl crt /etc/haproxy/certs/site.pem',
+  balance: 'Round robin rotates servers. Least connections selects the least busy server. Source uses the client address.',
+  server: 'Enter a name, host:port and options such as check.',
+  defaultBackend: 'Destination for requests that match no rule.',
+  rule: 'Match a path prefix and route requests to a backend using an ACL.',
+  rest: 'Other directives are kept as editable text, including timeouts and map rules.',
 }
 
 const KINDS: Kind[] = ['global', 'defaults', 'frontend', 'backend', 'listen']
@@ -125,8 +126,8 @@ export default function BuilderPanel({ config, onApply }:
     const parsed = parseConfig(config)
     setSections(parsed)
     const by = (k: Kind) => parsed.filter((s) => s.kind === k).length
-    setInfo(`Yüklendi: ${by('frontend')} frontend, ${by('backend')} backend, ${by('listen')} listen. ` +
-      'Tüm satırlar korunuyor — modellenmeyenler her bölümün "Diğer satırlar" alanında.')
+    setInfo(`Loaded: ${by('frontend')} frontend, ${by('backend')} backend, ${by('listen')} listen. ` +
+      'Additional directives are in Other lines.')
   }
 
   const backendNames = sections.filter((s) => hasServers(s.kind) && s.name).map((s) => s.name)
@@ -137,21 +138,15 @@ export default function BuilderPanel({ config, onApply }:
     <div className="builder">
       <div className="builder-intro">
         <div className="builder-intro-top">
-          <span>
-            Her bölümü düzenleyin; port/sunucu gibi sık değişenler form alanı, gerisi <b>aynen korunur</b>.
-            Alanların yanındaki <span className="info" style={{ margin: '0 4px' }}>i</span> simgesine gelin.
-            Bitince <b>Editöre yaz</b> deyip <b>Cluster</b>’dan deploy edin.
-          </span>
-          <button className="ghost" onClick={loadFromEditor} title="Editördeki mevcut config'i forma yükle">
-            ⤓ Editörden yükle
-          </button>
+          <span>{translate("Edit ports, servers and routes here. Review the preview, then choose")} <b>{translate("Write to editor")}</b> {translate("before deploying from Cluster.")} </span>
+          <button className="ghost" onClick={loadFromEditor} title={translate("Import current configuration")}>{translate("⤓ Import from editor")} </button>
         </div>
       </div>
 
       {info && (
         <div className="builder-import ok">
           <span>✓ {info}</span>
-          <button className="ghost" onClick={() => setInfo(null)}>kapat</button>
+          <button className="ghost" onClick={() => setInfo(null)}>{translate("Dismiss")}</button>
         </div>
       )}
 
@@ -163,77 +158,76 @@ export default function BuilderPanel({ config, onApply }:
               {KINDS.map((k) => <option key={k} value={k}>{k}</option>)}
             </select>
             {s.kind !== 'global' && s.kind !== 'defaults' && (
-              <input className="bsection-name" placeholder="ad" value={s.name}
+              <input className="bsection-name" placeholder={translate("name")} value={s.name}
                      onChange={(e) => patch(s.id, { name: e.target.value })} />
             )}
-            <button className="ico danger" title="Bölümü sil" onClick={() => removeSection(s.id)}>✕</button>
+            <button className="ico danger" title={translate("Delete section")} onClick={() => removeSection(s.id)}>✕</button>
           </div>
 
           {hasBinds(s.kind) && (
             <div className="bgroup">
-              <div className="bgroup-head">Bind (dinlenen) <Info t={HELP.bind} /></div>
+              <div className="bgroup-head">{translate("Bind (listener)")} <Info t={HELP.bind} /></div>
               {s.binds.map((b, i) => (
                 <div className="line-row" key={i}>
                   <input className="grow" placeholder="*:80  veya  *:443 ssl crt /etc/haproxy/certs/x.pem"
                          value={b.arg}
                          onChange={(e) => patch(s.id, { binds: s.binds.map((x, j) => j === i ? { arg: e.target.value } : x) })} />
-                  <button className="ico" title="Sil" onClick={() => patch(s.id, { binds: s.binds.filter((_, j) => j !== i) })}>−</button>
+                  <button className="ico" title={translate("Remove")} onClick={() => patch(s.id, { binds: s.binds.filter((_, j) => j !== i) })}>−</button>
                 </div>
               ))}
-              <button className="ghost add" onClick={() => patch(s.id, { binds: [...s.binds, { arg: '' }] })}>+ bind</button>
+              <button className="ghost add" onClick={() => patch(s.id, { binds: [...s.binds, { arg: '' }] })}>{translate("+ bind")}</button>
             </div>
           )}
 
           {hasServers(s.kind) && (
             <div className="bgroup">
-              <div className="bgroup-head">
-                Dağıtım <Info t={HELP.balance} />
+              <div className="bgroup-head">{translate("Load balancing")} <Info t={HELP.balance} />
                 <select value={s.balance} onChange={(e) => patch(s.id, { balance: e.target.value })}
                         style={{ marginLeft: 8, width: 150 }}>
                   {BALANCES.map((x) => <option key={x} value={x}>{x || '(belirtme)'}</option>)}
                 </select>
               </div>
-              <div className="bgroup-head" style={{ marginTop: 8 }}>Sunucular <Info t={HELP.server} /></div>
+              <div className="bgroup-head" style={{ marginTop: 8 }}>{translate("Servers")} <Info t={HELP.server} /></div>
               {s.servers.map((v, i) => {
                 const setSrv = (p: Partial<Srv>) =>
                   patch(s.id, { servers: s.servers.map((x, j) => j === i ? { ...x, ...p } : x) })
                 return (
                   <div className="line-row" key={i}>
-                    <input className="srv-name" placeholder="ad" value={v.name} onChange={(e) => setSrv({ name: e.target.value })} />
+                    <input className="srv-name" placeholder={translate("name")} value={v.name} onChange={(e) => setSrv({ name: e.target.value })} />
                     <input className="srv-addr" placeholder="10.0.0.5:8080" value={v.addr} onChange={(e) => setSrv({ addr: e.target.value })} />
                     <input className="srv-opts" placeholder="check" value={v.opts} onChange={(e) => setSrv({ opts: e.target.value })} />
-                    <button className="ico" title="Sil" onClick={() => patch(s.id, { servers: s.servers.filter((_, j) => j !== i) })}>−</button>
+                    <button className="ico" title={translate("Remove")} onClick={() => patch(s.id, { servers: s.servers.filter((_, j) => j !== i) })}>−</button>
                   </div>
                 )
               })}
-              <button className="ghost add" onClick={() => patch(s.id, { servers: [...s.servers, { name: `srv${s.servers.length + 1}`, addr: '', opts: 'check' }] })}>+ sunucu</button>
+              <button className="ghost add" onClick={() => patch(s.id, { servers: [...s.servers, { name: `srv${s.servers.length + 1}`, addr: '', opts: 'check' }] })}>{translate("+ server")}</button>
             </div>
           )}
 
           {hasBinds(s.kind) && (
             <div className="bgroup">
-              <div className="bgroup-head">Yönlendirme kuralları <Info t={HELP.rule} /></div>
+              <div className="bgroup-head">{translate("Routing rules")} <Info t={HELP.rule} /></div>
               {s.rules.map((r, i) => {
                 const setRule = (p: Partial<Rule>) =>
                   patch(s.id, { rules: s.rules.map((x, j) => j === i ? { ...x, ...p } : x) })
                 return (
                   <div className="line-row" key={i}>
-                    <span className="rl">Yol</span>
+                    <span className="rl">{translate("Path")}</span>
                     <input className="path" placeholder="/api" value={r.path} onChange={(e) => setRule({ path: e.target.value })} />
                     <span className="rl">→</span>
                     <select value={r.backend} onChange={(e) => setRule({ backend: e.target.value })}>
-                      <option value="">(havuz seç)</option>
+                      <option value="">{translate("(select backend)")}</option>
                       {backendNames.map((b) => <option key={b} value={b}>{b}</option>)}
                     </select>
-                    <button className="ico" title="Sil" onClick={() => patch(s.id, { rules: s.rules.filter((_, j) => j !== i) })}>−</button>
+                    <button className="ico" title={translate("Remove")} onClick={() => patch(s.id, { rules: s.rules.filter((_, j) => j !== i) })}>−</button>
                   </div>
                 )
               })}
-              <button className="ghost add" onClick={() => patch(s.id, { rules: [...s.rules, { path: '/', backend: '' }] })}>+ kural</button>
+              <button className="ghost add" onClick={() => patch(s.id, { rules: [...s.rules, { path: '/', backend: '' }] })}>{translate("+ rule")}</button>
               <div className="line-row" style={{ marginTop: 8 }}>
-                <span className="rl">Varsayılan havuz <Info t={HELP.defaultBackend} /></span>
+                <span className="rl">{translate("Default backend")} <Info t={HELP.defaultBackend} /></span>
                 <select value={s.defaultBackend} onChange={(e) => patch(s.id, { defaultBackend: e.target.value })}>
-                  <option value="">(yok)</option>
+                  <option value="">{translate("(none)")}</option>
                   {backendNames.map((b) => <option key={b} value={b}>{b}</option>)}
                   {s.defaultBackend && !backendNames.includes(s.defaultBackend) &&
                     <option value={s.defaultBackend}>{s.defaultBackend}</option>}
@@ -243,7 +237,7 @@ export default function BuilderPanel({ config, onApply }:
           )}
 
           <details className="bgroup raw">
-            <summary>Diğer satırlar (gelişmiş) <Info t={HELP.rest} /> {s.rest.split('\n').filter((l) => l.trim()).length || 0} satır</summary>
+            <summary>{translate("Other lines (advanced)")} <Info t={HELP.rest} /> {s.rest.split('\n').filter((l) => l.trim()).length || 0} {translate("lines")}</summary>
             <textarea className="rest-area" value={s.rest} spellCheck={false}
                       placeholder="option httplog&#10;timeout server 1h&#10;use_backend %[path,map_beg(/etc/haproxy/routes.map,be_default)]"
                       onChange={(e) => patch(s.id, { rest: e.target.value })} />
@@ -252,19 +246,19 @@ export default function BuilderPanel({ config, onApply }:
       ))}
 
       <div className="builder-card add-bar">
-        <span>Bölüm ekle:</span>
+        <span>{translate("Add section:")}</span>
         <button className="ghost" onClick={() => addSection('frontend')}>+ frontend</button>
         <button className="ghost" onClick={() => addSection('backend')}>+ backend</button>
         <button className="ghost" onClick={() => addSection('listen')}>+ listen</button>
-        <button className="ghost" onClick={() => setSections(defaultSections())} title="Boş şablona dön">sıfırla</button>
+        <button className="ghost" onClick={() => setSections(defaultSections())} title={translate("Reset to blank template")}>{translate("Reset")}</button>
       </div>
 
       <div className="builder-card">
-        <div className="card-head"><h4>Önizleme</h4><small>Oluşturulan haproxy.cfg</small></div>
+        <div className="card-head"><h4>{translate("Preview")}</h4><small>{translate("Generated haproxy.cfg")}</small></div>
         <pre className="snippet">{generated}</pre>
         <div className="builder-actions">
-          <button className="primary" disabled={!ready} onClick={() => onApply(generated)}>Editöre yaz</button>
-          <button disabled={!ready} onClick={() => onApply(generated, true)}>Editöre yaz + Cluster’a git</button>
+          <button className="primary" disabled={!ready} onClick={() => onApply(generated)}>{translate("Write to editor")}</button>
+          <button disabled={!ready} onClick={() => onApply(generated, true)}>{translate("Write to editor + open Cluster")}</button>
         </div>
       </div>
     </div>

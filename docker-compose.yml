@@ -32,6 +32,7 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       HG_ADMIN_KEY: ${HG_ADMIN_KEY:-}
       HG_ALLOW_ANONYMOUS: ${HG_ALLOW_ANONYMOUS:-0}
+      HG_TELEGRAM_BOT_TOKEN: ${HG_TELEGRAM_BOT_TOKEN:-}
       HG_SMTP_HOST: ${HG_SMTP_HOST:-}
       HG_SMTP_PORT: ${HG_SMTP_PORT:-587}
       HG_SMTP_USERNAME: ${HG_SMTP_USERNAME:-}
@@ -62,7 +63,7 @@ services:
     depends_on:
       - api
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:80/"]
+      test: ["CMD", "wget", "--header=Host: localhost", "-qO-", "http://127.0.0.1/"]
       interval: 30s
       timeout: 5s
       retries: 3

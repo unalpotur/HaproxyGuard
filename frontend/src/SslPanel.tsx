@@ -1,3 +1,4 @@
+import { translate } from './i18n'
 import { useEffect, useRef, useState } from 'react'
 import {
   scanSsl, analyzeCert, readNodeAction,
@@ -20,9 +21,9 @@ function CertCard({ c }: { c: CertificateInfo }) {
           {c.expiry_status} · {c.days_remaining}d
         </span>
       </div>
-      <small>issuer: {c.issuer_cn || '—'} · {c.key_type}{c.key_bits ? ` ${c.key_bits}` : ''} · {c.signature_algorithm}</small>
+      <small>{translate("issuer:")} {c.issuer_cn || '—'} · {c.key_type}{c.key_bits ? ` ${c.key_bits}` : ''} · {c.signature_algorithm}</small>
       {c.sans.length > 0 && <small>SAN: {c.sans.join(', ')}</small>}
-      <small>valid until {new Date(c.not_after).toUTCString()}</small>
+      <small>{translate("valid until")} {new Date(c.not_after).toUTCString()}</small>
       {c.issues.map((i, k) => <p key={k} className="cert-issue">⚠ {i}</p>)}
     </div>
   )
@@ -34,7 +35,7 @@ function CipherRow({ a }: { a: CipherAssessment }) {
       <span className="grade" style={{ background: GRADE_COLOR[a.grade] }}>{a.grade}</span>
       <div>
         <strong>{a.section} · {a.bind}</strong>
-        <small>min: {a.min_version ?? '—'} · ciphers: {a.ciphers ?? 'default'}</small>
+        <small>{translate("min:")} {a.min_version ?? '—'} {translate("· ciphers:")} {a.ciphers ?? 'default'}</small>
         {a.issues.map((i, k) => <p key={k} className="cert-issue">⚠ {i}</p>)}
       </div>
     </div>
@@ -77,22 +78,22 @@ export default function SslPanel({ config, node, scopeLabel, readServerFiles = f
 
   return (
     <div className="ssl-panel">
-      <div className="section-intro"><div><h2>Certificates · {scopeLabel}</h2><p>{node ? 'Certificate metadata comes from this server’s agent. TLS grades use its current working configuration.' : readServerFiles ? 'Inspect certificate files on the control plane host and its working configuration.' : 'Inspect the working configuration or paste a PEM. Select a server for its certificate inventory.'}</p></div></div>
-      {onManageCertificates && <div className="capability-note"><div><strong>Manage {scopeLabel} certificates</strong><p>Request or renew certificates on this server from its Cluster certificate panel.</p><button onClick={onManageCertificates}>Manage host certificates →</button></div></div>}
+      <div className="section-intro"><div><h2>{translate("Certificates ·")} {scopeLabel}</h2><p>{node ? translate("Certificate metadata comes from this server’s agent. TLS grades use its current working configuration.") : readServerFiles ? translate("Inspect certificate files on the control plane host and its working configuration.") : translate("Inspect the working configuration or paste a PEM. Select a server for its certificate inventory.")}</p></div></div>
+      {onManageCertificates && <div className="capability-note"><div><strong>{translate("Manage")} {scopeLabel} {translate("certificates")}</strong><p>{translate("Request or renew certificates on this server from its Cluster certificate panel.")}</p><button onClick={onManageCertificates}>{translate("Manage host certificates →")}</button></div></div>}
       <div className="ssl-actions">
-        <button onClick={scan} disabled={busy || !config.trim() || (node && node.status !== 'online')}>{busy ? 'Reading certificates…' : 'Scan config certificates'}</button>
-        {node && <button onClick={() => run(refreshCertificates)} disabled={busy || node.status !== 'online'}>Refresh server certificates</button>}
+        <button onClick={scan} disabled={busy || !config.trim() || (node && node.status !== 'online')}>{busy ? translate("Reading certificates…") : translate("Scan config certificates")}</button>
+        {node && <button onClick={() => run(refreshCertificates)} disabled={busy || node.status !== 'online'}>{translate("Refresh server certificates")}</button>}
       </div>
       {error && <p className="error">{error}</p>}
-      {node && <section aria-label="Selected server certificates">
-        <h3>{node.name} · certificate inventory</h3>
+      {node && <section aria-label={translate("Selected server certificates")}>
+        <h3>{node.name} {translate("· certificate inventory")}</h3>
         {typeof node.metrics.certificate_inventory_error === 'string' && <p className="cert-issue">{node.metrics.certificate_inventory_error}</p>}
-        {node.status !== 'online' && <p className="cert-issue">Agent unavailable. Showing last reported inventory.</p>}
-        {certificates === null ? <p className="empty">No certificate inventory received. Refresh server certificates to read it from this agent.</p>
-          : certificates.length === 0 ? <p className="empty">No certificates reported by this server.</p>
+        {node.status !== 'online' && <p className="cert-issue">{translate("Agent unavailable. Showing last reported inventory.")}</p>}
+        {certificates === null ? <p className="empty">{translate("No certificate inventory received. Refresh server certificates to read it from this agent.")}</p>
+          : certificates.length === 0 ? <p className="empty">{translate("No certificates reported by this server.")}</p>
           : certificates.map((cert, i) => <div className="cert-card" key={`${cert.path}-${i}`}>
-            <div className="cert-head"><strong>{cert.subject_cn || '(no CN)'}</strong><span>{cert.days_remaining == null ? 'Expiry unavailable' : `${cert.days_remaining} days remaining`}</span></div>
-            <code>{cert.path}</code><small>Issuer: {cert.issuer_cn || '—'}</small><small>Valid until: {cert.not_after || '—'}</small>
+            <div className="cert-head"><strong>{cert.subject_cn || '(no CN)'}</strong><span>{cert.days_remaining == null ? translate("Expiry unavailable") : `${cert.days_remaining} days remaining`}</span></div>
+            <code>{cert.path}</code><small>{translate("Issuer:")} {cert.issuer_cn || '—'}</small><small>{translate("Valid until:")} {cert.not_after || '—'}</small>
             {cert.sans?.length > 0 && <small>SAN: {cert.sans.join(', ')}</small>}
           </div>)}
       </section>}
@@ -109,12 +110,12 @@ export default function SslPanel({ config, node, scopeLabel, readServerFiles = f
             <ul className="ssl-alerts">{report.alerts.map((a, i) => <li key={i}>{a}</li>)}</ul>
           )}
 
-          <h4>Cipher / TLS grades</h4>
-          {report.ciphers.length === 0 && <p className="empty">No SSL binds.</p>}
+          <h4>{translate("Cipher / TLS grades")}</h4>
+          {report.ciphers.length === 0 && <p className="empty">{translate("No SSL binds.")}</p>}
           {report.ciphers.map((a, i) => <CipherRow key={i} a={a} />)}
 
-          <h4>Certificate references in working configuration</h4>
-          {report.references.length === 0 && <p className="empty">No certificate references.</p>}
+          <h4>{translate("Certificate references in working configuration")}</h4>
+          {report.references.length === 0 && <p className="empty">{translate("No certificate references.")}</p>}
           {!readServerFiles && report.references.map((ref, i) => <p key={`${ref.path}-${i}`}><code>{ref.path}</code> <small>{ref.kind} · {ref.section}</small></p>)}
           {report.certificates.map((e, i) => (
             <div key={i} className="cert-entry">
@@ -126,11 +127,11 @@ export default function SslPanel({ config, node, scopeLabel, readServerFiles = f
         </>
       )}
 
-      <h4>Inspect a PEM</h4>
+      <h4>{translate("Inspect a PEM")}</h4>
       <textarea className="pem-input" value={pem} spellCheck={false}
                 onChange={(e) => setPem(e.target.value)}
-                placeholder="Paste a certificate (PEM) to inspect expiry & key…" />
-      <button onClick={checkPem} disabled={busy || !pem.trim()}>Inspect certificate</button>
+                placeholder={translate("Paste a certificate (PEM) to inspect expiry & key…")} />
+      <button onClick={checkPem} disabled={busy || !pem.trim()}>{translate("Inspect certificate")}</button>
       {pemCerts && pemCerts.map((c, i) => <CertCard key={i} c={c} />)}
     </div>
   )

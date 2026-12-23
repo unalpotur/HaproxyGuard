@@ -151,3 +151,25 @@ async def test_overview_counts_and_drift(db, session_factory):
     assert ov.online == 2
     assert ov.distinct_config_hashes == 2  # configuration drift
     assert ov.haproxy_versions == {"2.8": 1, "3.0": 1}
+
+
+async def test_target_validation_failure_is_terminal(db, session_factory, monkeypatch):
+    reg = ClusterRegistry(session_factory)
+    nid = (await reg.enroll("lab", "lab", {})).node.id
+    def unexpected(_):
+        raise AssertionError("target has its own dependencies")
+    monkeypatch.setattr("app.cluster.registry.validate", unexpected)
+    await reg.heartbeat(nid, HeartbeatInput(metrics={"target_validation": True}))
+    await reg.deploy(CFG, [nid], None, True)
+    await reg.heartbeat(nid, HeartbeatInput(config_version=1))
+    await reg.deploy(CFG2, [nid], None, True, {"/etc/haproxy/bad.map": "QQ=="})
+    failed = HeartbeatInput(config_version=1, deployment_failure={"version": 2, "message": "rolled back"})
+    reply = await reg.heartbeat(nid, failed)
+    assert reply.desired_config is None
+    assert (await reg.get(nid)).applied_version == 1
+    assert any(d.version == 2 and d.status == "failed" for d in await reg.deployments(nid))
+    await reg.deploy(CFG, [nid], None, True)
+    next_reply = await reg.heartbeat(nid, failed)
+    assert next_reply.desired_version == 3 and not next_reply.desired_files
+    rollback = await reg.rollback(nid)
+    assert "version 1" in rollback.message

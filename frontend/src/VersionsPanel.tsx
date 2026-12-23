@@ -1,3 +1,4 @@
+import { translate } from './i18n'
 import { useCallback, useEffect, useState } from 'react'
 import {
   listVersions, saveVersion, versionDiff, restoreVersion,
@@ -56,32 +57,28 @@ export default function VersionsPanel({ config, onRestore }: Props) {
   return (
     <div className="versions-panel">
       {error && <p className="error">{error}</p>}
-      <p className="assistant-intro">
-        Git-style history of the editor config. Save snapshots, diff any two, and
-        restore a previous version into the editor.
-      </p>
+      <p className="assistant-intro"> {translate("Git-style history of the editor config. Save snapshots, diff any two, and restore a previous version into the editor.")} </p>
 
       <div className="enroll-row">
-        <input placeholder="label (e.g. before-tls-change)" value={label}
+        <input placeholder={translate("label (e.g. before-tls-change)")} value={label}
                onChange={(e) => setLabel(e.target.value)} />
-        <input placeholder="message" value={message} style={{ flex: 1 }}
+        <input placeholder={translate("message")} value={message} style={{ flex: 1 }}
                onChange={(e) => setMessage(e.target.value)} />
-        <button onClick={save}>Save current config</button>
+        <button onClick={save}>{translate("Save current config")}</button>
       </div>
 
       <div className="cluster-actions">
-        <button onClick={showDiff} disabled={pick.length !== 2}>
-          Diff selected ({pick.length}/2)
+        <button onClick={showDiff} disabled={pick.length !== 2}> {translate("Diff selected (")}{pick.length}/2)
         </button>
         {pick.length === 2 && <small>{pick[0]} → {pick[1]}</small>}
       </div>
 
       <table className="node-table">
         <thead>
-          <tr><th></th><th>Version</th><th>Author</th><th>Message</th><th>Hash</th><th>When</th><th></th></tr>
+          <tr><th></th><th>{translate("Version")}</th><th>{translate("Author")}</th><th>{translate("Message")}</th><th>{translate("Hash")}</th><th>{translate("When")}</th><th></th></tr>
         </thead>
         <tbody>
-          {versions.length === 0 && <tr><td colSpan={7} className="empty">No versions saved yet.</td></tr>}
+          {versions.length === 0 && <tr><td colSpan={7} className="empty">{translate("No versions saved yet.")}</td></tr>}
           {versions.map((v) => (
             <tr key={v.id}>
               <td><input type="checkbox" checked={pick.includes(v.id)} onChange={() => togglePick(v.id)} /></td>
@@ -90,7 +87,7 @@ export default function VersionsPanel({ config, onRestore }: Props) {
               <td><small>{v.message || '—'}</small></td>
               <td><code>{v.content_hash}</code></td>
               <td><small>{new Date(v.created_at).toLocaleString()}</small></td>
-              <td><button onClick={() => restore(v.id)}>Restore</button></td>
+              <td><button onClick={() => restore(v.id)}>{translate("Restore")}</button></td>
             </tr>
           ))}
         </tbody>
@@ -98,7 +95,7 @@ export default function VersionsPanel({ config, onRestore }: Props) {
 
       {diff !== null && (
         <>
-          <h4>Diff</h4>
+          <h4>{translate("Diff")}</h4>
           <pre className="diff">{diff}</pre>
         </>
       )}

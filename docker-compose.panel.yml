@@ -1,0 +1,13 @@
+services:
+  api:
+    volumes:
+      - ${HOME}/.config/haproxy-guard/maintenance:/var/lib/hg-maintenance
+      - ${HOME}/.config/haproxy-guard/panel-state:/var/lib/hg-panel
+    env_file:
+      - ${HOME}/.config/haproxy-guard/panel.env
+  web:
+    ports:
+      - "19443:443"
+    volumes:
+      - ./docker/panel.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${HOME}/.config/haproxy-guard/tls:/run/hg:ro

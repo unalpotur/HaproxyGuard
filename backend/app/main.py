@@ -1,5 +1,6 @@
 import os
 import asyncio
+import logging
 import subprocess
 import shlex
 from pathlib import Path
@@ -23,18 +24,23 @@ from . import security as sec
 from . import assistant as ai
 from . import cluster as cl
 from . import alerts as al
+from . import panel_session, panel_mfa
 from . import authz
 from . import versions as ver
 from .metrics.client import StatsClientError, StatsSocketClient
 from .metrics.collector import MetricsCollector
 from .db import init_db, close_db, AsyncSessionLocal
 from .orm import PrincipalRow
+from .cluster import updates, operations, plans
+from .cluster.registry import OFFLINE_AFTER_SECONDS
 from .logging import setup_logging
 from .alerts.monitor import MonitoringService
+from .alerts.backend_health import PolicyInput
 from .alerts.models import (AcknowledgeInput, Delivery, Incident, MonitoringSettings,
                             MonitoringStatus, Silence, SilenceInput)
 
 collector: MetricsCollector | None = None
+logger = logging.getLogger(__name__)
 fix_engine = FixEngine()
 registry = cl.ClusterRegistry()
 channels = al.ChannelRegistry()
@@ -90,9 +96,12 @@ async def lifespan(app: FastAPI):
         collector.start()
 
     monitor.start()
+    scheduler = asyncio.create_task(plans.worker(registry._sf))
     try:
         yield
     finally:
+        scheduler.cancel()
+        await asyncio.gather(scheduler, return_exceptions=True)
         await monitor.stop()
         if collector:
             await collector.stop()
@@ -105,10 +114,10 @@ async def protect_api(connection: HTTPConnection) -> None:
         return
     route = connection.scope.get("route")
     if getattr(route, "path", "") in {
-        "/", "/api/health", "/api/agent/script", "/api/agent/{node_id}/heartbeat",
+        "/", "/api/session", "/api/health", "/api/agent/script", "/api/agent/{node_id}/heartbeat",
     }:
         return
-    await current_principal(connection.headers.get("x-api-key"))
+    await current_principal(connection, connection.headers.get("x-api-key"))
 
 
 app = FastAPI(
@@ -128,6 +137,32 @@ async def _rate_limit_handler(request: Request, exc: RateLimitExceeded) -> JSONR
         status_code=429,
         content={"detail": "Rate limit exceeded. Try again later."},
     )
+
+
+@app.get("/api/session")
+async def panel_status(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    if panel_session.enabled():
+        panel_session.check_proxy(request)
+    return {"enabled": panel_session.enabled(), "authenticated": panel_session.active(request),
+            "mfa": panel_mfa.enabled(), "setup": panel_mfa.configured()}
+
+
+@app.post("/api/session")
+@limiter.limit("10/minute")
+async def panel_login(request: Request, response: Response, body: panel_session.Login):
+    try:
+        result = await panel_session.login(request, response, body)
+    except HTTPException:
+        await audit.append("panel", "anonymous", "panel.login", status="denied")
+        raise
+    await audit.append("admin", "admin", "panel.login")
+    return result
+
+
+@app.delete("/api/session")
+async def panel_logout(request: Request, response: Response):
+    return panel_session.logout(request, response)
 
 
 class ConfigInput(BaseModel):
@@ -152,10 +187,12 @@ async def _ws_auth(token: str | None) -> authz.Principal | None:
     return await principals.authenticate(token)
 
 
-async def current_principal(x_api_key: str | None = Header(default=None)) -> authz.Principal:
+async def current_principal(connection: HTTPConnection, x_api_key: str | None = Header(default=None)) -> authz.Principal:
     """Resolve the caller; anonymous admin requires explicit development opt-in."""
     if await principals.is_open():
         return authz.Principal(name="anonymous", role="admin")
+    if panel_session.active(connection):
+        x_api_key = os.environ["HG_ADMIN_KEY"]
     p = await principals.authenticate(x_api_key or "")
     if p is None:
         raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key")
@@ -169,6 +206,15 @@ async def require(principal: authz.Principal, role: str, action: str, target: st
                            detail=f"requires {role}")
         raise HTTPException(status_code=403, detail=f"Requires '{role}' role")
     await audit.append(principal.name, principal.role, action, target)
+
+
+@app.post("/api/session/mfa")
+@limiter.limit("8/minute")
+async def modify_mfa(request: Request, response: Response, body: panel_mfa.Change,
+                     principal: authz.Principal = Depends(current_principal)):
+    response.headers["Cache-Control"] = "no-store"
+    await require(principal, "admin", "panel.mfa." + body.action)
+    return await panel_session.manage_mfa(request, body)
 
 
 @app.get("/")
@@ -426,6 +472,15 @@ async def create_principal(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.patch("/api/auth/principals/{name}")
+async def edit_principal(name: str, body: authz.PrincipalInput,
+                         principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "admin", "auth.change_role", name)
+    if name in ("admin", principal.name) or body.name != name:
+        raise HTTPException(409, "Cannot change this account")
+    return await principals.change_role(name, body.role)
+
+
 @app.delete("/api/auth/principals/{name}")
 @limiter.limit("5/minute")
 async def delete_principal(
@@ -434,6 +489,8 @@ async def delete_principal(
     principal: authz.Principal = Depends(current_principal),
 ) -> dict:
     await require(principal, "admin", "auth.delete_principal", name)
+    if name in ("admin", principal.name):
+        raise HTTPException(409, "Cannot remove this account")
     if not await principals.remove(name):
         raise HTTPException(status_code=404, detail="Unknown principal")
     return {"removed": name}
@@ -505,6 +562,28 @@ async def alerts_remove_channel(
 
 
 # Persistent monitoring runs in the API lifespan, independent of browser tabs.
+@app.get("/api/monitoring/backends/{node_id}")
+async def backend_states(node_id: str, principal: authz.Principal = Depends(current_principal)):
+    node = await registry.get(node_id)
+    if not node:
+        raise HTTPException(404, "Unknown node")
+    return await monitor.backend_states(node)
+
+
+@app.put("/api/monitoring/backends/{node_id}")
+async def backend_policy(node_id: str, body: PolicyInput,
+                         principal: authz.Principal = Depends(current_principal)):
+    await require(principal, "operator", "monitoring.backend",
+                  f"{node_id}/{body.pool} {body.mode} muted={body.muted}"[:256])
+    node = await registry.get(node_id)
+    if not node:
+        raise HTTPException(404, "Unknown node")
+    try:
+        return await monitor.set_backend_policy(node, body, principal.name)
+    except KeyError:
+        raise HTTPException(404, "Unknown backend")
+
+
 @app.get("/api/monitoring/settings", response_model=MonitoringSettings)
 async def monitoring_settings(principal: authz.Principal = Depends(current_principal)):
     await require(principal, "viewer", "monitoring.settings.read")
@@ -604,8 +683,16 @@ async def _ssh_deploy(node_id: str, host: str, user: str,
     await registry.set_deploy_status(node_id, "deploying")
     guard_url = os.environ.get("GUARD_PUBLIC_URL", "http://localhost:8080")
     env = {**os.environ, "SSHPASS": password}
+    # Without a password we rely on SSH key auth (BatchMode) and on sudo
+    # running without a password (or on the user already being root).
 
     root_script = f'''set -e
+# Cleanup any existing agent installation
+systemctl stop haproxy-guard-agent 2>/dev/null || true
+systemctl disable haproxy-guard-agent 2>/dev/null || true
+pkill -f '^/usr/bin/python3 /opt/haproxy-guard/haproxy_guard_agent[.]py' 2>/dev/null || true
+rm -f /root/.haproxy-guard-agent/state.json
+rm -f /opt/haproxy-guard/agent.env
 umask 077
 mkdir -p /opt/haproxy-guard/certs
 curl -sSf "{guard_url}/api/agent/script" -o /opt/haproxy-guard/haproxy_guard_agent.py
@@ -678,15 +765,27 @@ systemctl daemon-reload
 systemctl enable haproxy-guard-agent
 systemctl restart haproxy-guard-agent
 '''
-    bootstrap = ("#!/usr/bin/env bash\nset -e\n"
-                 f"SUDO_PASS={shlex.quote(password)}\n"
-                 'printf "%s\\n" "$SUDO_PASS" | sudo -S bash -c '
-                 + shlex.quote(root_script) + '\necho "DEPLOY_OK"\n')
+    # Always wrap the password in single quotes so shell metacharacters
+    # (notably a trailing "!") are taken literally by the remote bash.
+    quoted_password = "'" + password.replace("'", "'\"'\"'") + "'"
+    if password:
+        bootstrap = ("#!/usr/bin/env bash\nset -e\n"
+                     f"SUDO_PASS={quoted_password}\n"
+                     'printf "%s\\n" "$SUDO_PASS" | sudo -S bash -c '
+                     + shlex.quote(root_script) + '\necho "DEPLOY_OK"\n')
+    else:
+        bootstrap = ("#!/usr/bin/env bash\nset -e\n"
+                     'if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo -n"; fi\n'
+                     '$SUDO bash -c ' + shlex.quote(root_script) + '\necho "DEPLOY_OK"\n')
 
     try:
+        ssh_cmd = ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10"]
+        if password:
+            ssh_cmd = ["sshpass", "-e", *ssh_cmd]
+        else:
+            ssh_cmd += ["-o", "BatchMode=yes"]
         proc = await asyncio.create_subprocess_exec(
-            "sshpass", "-e", "ssh", "-o", "StrictHostKeyChecking=yes",
-            "-o", "ConnectTimeout=10", "--", f"{user}@{host}",
+            *ssh_cmd, "--", f"{user}@{host}",
             "bash -s",
             env=env,
             stdin=subprocess.PIPE,
@@ -696,8 +795,14 @@ systemctl restart haproxy-guard-agent
         if proc.returncode == 0 and b"DEPLOY_OK" in stdout:
             await registry.set_deploy_status(node_id, "deployed")
         else:
+            logger.warning(
+                "agent deploy failed node=%s host=%s rc=%s stdout=%r stderr=%r",
+                node_id, host, proc.returncode,
+                stdout.decode(errors="replace")[-2000:],
+                stderr.decode(errors="replace")[-2000:])
             await registry.set_deploy_status(node_id, "failed")
     except Exception:
+        logger.exception("agent deploy crashed node=%s host=%s", node_id, host)
         await registry.set_deploy_status(node_id, "failed")
 
 
@@ -728,6 +833,15 @@ async def cluster_remove(
     if not await registry.remove(node_id):
         raise HTTPException(status_code=404, detail="Unknown node")
     return {"removed": node_id}
+
+
+@app.get("/api/cluster/nodes/{node_id}/traffic")
+async def cluster_traffic(node_id: str, hours: int = 1):
+    if hours not in (1, 24, 168):
+        raise HTTPException(422, "Choose 1, 24 or 168 hours")
+    if await registry.get(node_id) is None:
+        raise HTTPException(404, "Unknown node")
+    return await registry.history(node_id, hours)
 
 
 @app.get("/api/cluster/nodes/{node_id}/deployments", response_model=list[cl.Deployment])
@@ -819,6 +933,23 @@ async def cluster_node_action(
         raise HTTPException(status_code=409, detail=str(exc))
 
 
+@app.get("/api/cluster/agent-updates")
+async def list_agent_updates(principal: authz.Principal = Depends(current_principal)):
+    async with AsyncSessionLocal() as db:
+        return {**await updates.manage(db, None, OFFLINE_AFTER_SECONDS), "admin": principal.role == "admin" and not await principals.is_open()}
+
+
+@app.post("/api/cluster/agent-updates")
+async def queue_agent_updates(body: updates.Request, principal: authz.Principal = Depends(current_principal)):
+    if await principals.is_open():
+        raise HTTPException(403, "Named administrator required")
+    action = "agent.update" if body.automatic is None else "agent.auto." + str(body.automatic).lower()
+    await require(principal, "admin", action, ",".join(body.ids)[:120])
+    async with AsyncSessionLocal() as db:
+        await updates.manage(db, body, OFFLINE_AFTER_SECONDS)
+    return {"ok": True}
+
+
 # --- Multi-node cluster: agent plane ------------------------------------
 
 async def _auth_agent(node_id: str, authorization: str | None) -> None:
@@ -899,6 +1030,8 @@ async def haproxy_info() -> dict:
 
 @app.websocket("/api/ws/metrics")
 async def metrics_ws(ws: WebSocket, token: str | None = None) -> None:
+    if panel_session.active(ws):
+        token = os.environ["HG_ADMIN_KEY"]
     principal = await _ws_auth(token)
     if principal is None:
         await ws.accept()
@@ -931,3 +1064,6 @@ def agent_script():
     if script_path.exists():
         return PlainTextResponse(script_path.read_text(), media_type="text/plain")
     return PlainTextResponse("# agent not found", status_code=404)
+
+
+operations.routes(app, current_principal, require, registry)

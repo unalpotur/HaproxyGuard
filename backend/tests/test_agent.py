@@ -67,6 +67,7 @@ def test_bundle_files_are_present_for_validation_and_restored_on_failure(tmp_pat
     monkeypatch.setattr(agent, "apply_config_fn", lambda *args: (failure != "reload", "reload result"))
     files = {str(certificate): base64.b64encode(b"new certificate").decode(),
              str(new_file): base64.b64encode(b"map").decode()}
+    monkeypatch.setattr(agent, "_deployment_healthy", lambda: True)
     ok, _ = agent.apply_config_bundle("new config", files, str(tmp_path / "haproxy.cfg"), [])
     assert ok == (failure is None)
     assert certificate.read_bytes() == (b"new certificate" if ok else b"old certificate")
@@ -97,6 +98,7 @@ def test_bundle_deletions_are_restored_when_validation_fails(tmp_path, monkeypat
 
     monkeypatch.setattr(agent, "validate_fn", validate)
     monkeypatch.setattr(agent, "apply_config_fn", lambda *args: (True, "reloaded"))
+    monkeypatch.setattr(agent, "_deployment_healthy", lambda: True)
     ok, _ = agent.apply_config_bundle("config", {str(extra): None}, str(tmp_path / "haproxy.cfg"), [])
     assert ok == valid
     assert extra.exists() != valid
@@ -300,3 +302,39 @@ def test_action_result_survives_failed_heartbeat(tmp_path):
     assert payloads[1]["last_action"] == result
     assert payloads[2]["last_action"] == result
     assert "last_action" not in payloads[3]
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+def test_health_failure_restores_bundle_before_reloading(tmp_path, monkeypatch, recovered):
+    cfg = tmp_path / "haproxy.cfg"
+    cfg.write_text("old")
+    extra = tmp_path / "routes.map"
+    extra.write_bytes(b"A")
+    monkeypatch.setattr(agent, "_ALLOWED_ROOTS", (str(tmp_path) + "/",))
+    checks = iter([False, recovered])
+    monkeypatch.setattr(agent, "_deployment_healthy", lambda: next(checks))
+    seen = []
+    def validate(text):
+        seen.append((text, extra.read_bytes()))
+        return True, ""
+    monkeypatch.setattr(agent, "validate_fn", validate)
+    monkeypatch.setattr(agent, "_run", lambda *a, **kw: (0, ""))
+    ok, message = agent.apply_config_bundle("new", {str(extra): "Qg=="}, str(cfg), ["reload"])
+    assert not ok
+    assert ("rolled back and verified" if recovered else "ROLLBACK FAILED") in message
+    assert seen == [("new", b"B"), ("old", b"A")]
+    assert cfg.read_text() == "old"
+
+
+def test_bounded_private_backup_on_change(tmp_path, monkeypatch):
+    folder = tmp_path / "backups"
+    monkeypatch.setenv("HG_BACKUP_DIR", str(folder))
+    cfg = tmp_path / "haproxy.cfg"
+    for i in range(23):
+        cfg.write_text(str(i))
+        agent.backup_config(cfg)
+    files = sorted(folder.glob("*.cfg"))
+    assert len(files) == 20 and files[0].read_text() == "3"
+    assert agent.backup_config(cfg)["count"] == 20
+    assert len(list(folder.glob("*.cfg"))) == 20
+    assert files[-1].stat().st_mode & 0o777 == 0o600

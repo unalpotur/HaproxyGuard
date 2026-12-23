@@ -1,3 +1,4 @@
+import { translate } from './i18n'
 import { useEffect, useState } from 'react'
 import {
   assistantStatus, assistantAnalyze,
@@ -51,23 +52,19 @@ export default function AssistantPanel({ config, nodeId, includeMetrics = false,
   return (
     <div className="assistant-panel">
       <p className="assistant-intro">
-        <strong>{scopeLabel}</strong> · {' '}
-        Diagnoses the deployment from its config, security &amp; TLS posture, and
-        (optionally) access logs — producing a risk score, root causes and fixes.
-      </p>
+        <strong>{scopeLabel}</strong> · {' '} {translate("Diagnoses the deployment from its config, security & TLS posture, and (optionally) access logs — producing a risk score, root causes and fixes.")} </p>
       <textarea
         className="logs-input" value={logs} spellCheck={false}
         onChange={(e) => setLogs(e.target.value)}
-        placeholder="Optional: paste HAProxy access logs (option httplog) for error-rate analysis…"
+        placeholder={translate("Optional: paste HAProxy access logs (option httplog) for error-rate analysis…")}
       />
       <div className="assistant-actions">
-        <button onClick={run} disabled={busy || !config.trim()}>{busy ? 'Analyzing…' : 'Diagnose'}</button>
+        <button onClick={run} disabled={busy || !config.trim()}>{busy ? translate("Analyzing…") : translate("Diagnose")}</button>
         <label className={llmAvailable ? '' : 'disabled'} title={
-          llmAvailable ? 'Use Claude for a written analysis'
-            : 'Set ANTHROPIC_API_KEY on the server to enable'}>
+          llmAvailable ? translate("Use Claude for a written analysis")
+            : translate("Set ANTHROPIC_API_KEY on the server to enable")}>
           <input type="checkbox" checked={useLlm && llmAvailable} disabled={!llmAvailable}
-                 onChange={(e) => setUseLlm(e.target.checked)} />
-          AI narrative {llmAvailable ? '' : '(unavailable)'}
+                 onChange={(e) => setUseLlm(e.target.checked)} /> {translate("AI narrative")} {llmAvailable ? '' : '(unavailable)'}
         </label>
       </div>
       {error && <p className="error">{error}</p>}
@@ -80,34 +77,31 @@ export default function AssistantPanel({ config, nodeId, includeMetrics = false,
             </span>
             <div>
               <strong style={{ color: RISK_COLOR[report.risk_level] }}>
-                {report.risk_level.toUpperCase()} RISK
-              </strong>
+                {report.risk_level.toUpperCase()} {translate("RISK")} </strong>
               <p>{report.summary}</p>
             </div>
           </div>
 
           {report.llm_narrative && (
             <div className="narrative">
-              <h4>AI analysis {report.used_llm && <span className="badge ai">Claude</span>}</h4>
+              <h4>{translate("AI analysis")} {report.used_llm && <span className="badge ai">Claude</span>}</h4>
               <p>{report.llm_narrative}</p>
             </div>
           )}
 
           {report.log_summary && report.log_summary.parsed > 0 && (
-            <p className="log-stats">
-              Logs: {report.log_summary.parsed} parsed · error rate{' '}
-              {(report.log_summary.error_rate * 100).toFixed(1)}% · {report.log_summary.slow_count} slow
-              {report.log_summary.avg_response_ms != null &&
+            <p className="log-stats"> {translate("Logs:")} {report.log_summary.parsed} {translate("parsed · error rate")}{' '}
+              {(report.log_summary.error_rate * 100).toFixed(1)}% · {report.log_summary.slow_count} {translate("slow")} {report.log_summary.avg_response_ms != null &&
                 ` · avg ${report.log_summary.avg_response_ms}ms`}
             </p>
           )}
 
-          <h4>Root causes</h4>
+          <h4>{translate("Root causes")}</h4>
           {report.root_causes.length === 0
-            ? <p className="empty">No significant issues detected.</p>
+            ? <p className="empty">{translate("No significant issues detected.")}</p>
             : report.root_causes.map((c, i) => <CauseRow key={i} c={c} />)}
 
-          <h4>Recommendations</h4>
+          <h4>{translate("Recommendations")}</h4>
           <ol className="recs">
             {report.recommendations.map((r, i) => (
               <li key={i}>

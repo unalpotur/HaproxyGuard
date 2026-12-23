@@ -1,3 +1,4 @@
+import { translate } from './i18n'
 import type { AnalysisResult } from './api'
 
 const SEVERITY_COLOR: Record<string, string> = {
@@ -10,7 +11,7 @@ const SEVERITY_COLOR: Record<string, string> = {
 
 export default function FindingsPanel({ result }: { result: AnalysisResult }) {
   if (result.findings.length === 0) {
-    return <p className="empty">No findings in this analysis.</p>
+    return <p className="empty">{translate("No findings in this analysis.")}</p>
   }
   return (
     <div className="findings">
@@ -29,14 +30,13 @@ export default function FindingsPanel({ result }: { result: AnalysisResult }) {
             </span>
             <strong>{f.title}</strong>
             {f.category && <span className="category">{f.category}</span>}
-            {f.fixable && <span className="fixable" title="An auto-fix is available">auto-fix</span>}
+            {f.fixable && <span className="fixable" title={translate("An auto-fix is available")}>{translate("auto-fix")}</span>}
             <code>{f.rule_id}</code>
           </div>
           <p>{f.detail}</p>
           {f.suggestion && <p className="suggestion">{f.suggestion}</p>}
           {f.section && (
-            <small>
-              section: {f.section}
+            <small> {translate("section:")} {f.section}
               {f.line_number ? ` (line ${f.line_number})` : ''}
             </small>
           )}

@@ -1,3 +1,6 @@
+import ClusterOperations from './ClusterOperations'
+import AgentUpdates from './AgentUpdates'
+import { translate } from './i18n'
 import { Fragment, useCallback, useEffect, useState, type CSSProperties } from 'react'
 import {
   clusterNodes, clusterOverview, clusterEnroll, clusterDeploy, clusterDeployCheck,
@@ -18,7 +21,7 @@ const SVC_COLOR: Record<string, string> = {
 const certColor = (d: number | null) =>
   d == null ? '#64748b' : d < 0 || d <= 7 ? '#dc2626' : d <= 30 ? '#ea580c' : '#16a34a'
 const certLabel = (d: number | null) =>
-  d == null ? '?' : d < 0 ? `${-d} gün önce doldu` : `${d} gün`
+  d == null ? '?' : d < 0 ? `${-d} days overdue` : `${d} days`
 
 // Pull the cert-list result out of a node's last_action_result (if fresh).
 function nodeCerts(n: ClusterNode): NodeCert[] | null {
@@ -45,13 +48,13 @@ export default function ClusterPanel({ config, bundleFiles = {}, onLoadConfig, c
   const [overview, setOverview] = useState<ClusterOverview | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [tokens, setTokens] = useState<Record<string, string>>({})
+  const [sshHost, setSshHost] = useState('')
+  const [sshUser, setSshUser] = useState('')
+  // Advanced (optional) fields
   const [name, setName] = useState('')
   const [address, setAddress] = useState('')
-  const [labels, setLabels] = useState('role=edge')
-  const [sshHost, setSshHost] = useState('')
-  const [sshUser, setSshUser] = useState('root')
+  const [labels, setLabels] = useState('')
   const [sshPass, setSshPass] = useState('')
-  const [autoDeploy, setAutoDeploy] = useState(false)
   const [manageMode, setManageMode] = useState("auto")
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -82,11 +85,21 @@ export default function ClusterPanel({ config, bundleFiles = {}, onLoadConfig, c
   }
 
   const enroll = () => guard(async () => {
-    if (!name.trim() || !address.trim()) throw new Error('name and address required')
-    const res = await clusterEnroll(name, address, parseLabels(labels),
-      sshHost || undefined, sshUser || undefined, sshPass || undefined, autoDeploy, manageMode)
+    const host = sshHost.trim() || address.trim()
+    if (!host) throw new Error('Enter an SSH host or IP address')
+    // SSH host given => install the agent over SSH; name defaults to the host.
+    const res = await clusterEnroll({
+      name: name.trim() || host,
+      address: address.trim() || host,
+      labels: parseLabels(labels),
+      sshHost: host,
+      sshUser: sshUser.trim() || undefined,
+      sshPassword: sshPass || undefined,
+      autoDeploy: true,
+      manageMode,
+    })
     setTokens((t) => ({ ...t, [res.node.id]: res.token }))
-    setName(''); setAddress(''); setSshHost('')
+    setName(''); setAddress(''); setSshHost(''); setSshUser(''); setSshPass(''); setLabels('')
     setNotice(`Enrolled ${res.node.name}. Token: ${res.token}`)
   })
 
@@ -103,12 +116,12 @@ export default function ClusterPanel({ config, bundleFiles = {}, onLoadConfig, c
     const check = await clusterDeployCheck(config, Object.keys(bundleFiles))
     if (check.missing.length) {
       const ok = window.confirm(
-        'Uyarı — bu config şu harici dosyalara bağımlı ve elimizde yok:\n  ' +
+        'Missing dependencies:\n  ' +
         check.missing.join('\n  ') +
-        "\n\nHedef node'larda bu dosyalar yoksa deploy 'haproxy -c' ile başarısız olur." +
-        "\nİpucu: önce kaynak node'da 'Fetch config' ile çekerseniz dosyalar da gelir." +
-        '\n\nYine de devam edilsin mi?')
-      if (!ok) { setNotice('Deploy iptal edildi.'); return }
+        "\n\nValidation will fail if target files are missing." +
+        "\nFetch the source configuration first to include dependencies." +
+        '\n\nContinue anyway?')
+      if (!ok) { setNotice(translate("Deployment cancelled.")); return }
     }
     // Ship only the files this config actually references (incl. cert dirs).
     const filesToSend: Record<string, string> = {}
@@ -118,8 +131,8 @@ export default function ClusterPanel({ config, bundleFiles = {}, onLoadConfig, c
     }
     const res = await clusterDeploy(config, [...selected], true, filesToSend)
     const nf = Object.keys(filesToSend).length
-    setNotice(`Deployed to ${res.deployments.length} node(s)` +
-      (nf ? ` (+${nf} dosya: ${Object.keys(filesToSend).map(shortPath).join(', ')})` : '') +
+    setNotice(`Submitted to ${res.deployments.length} server(s). See deployment status below.` +
+      (nf ? ` (+${nf} files: ${Object.keys(filesToSend).map(shortPath).join(', ')})` : '') +
       (res.skipped.length ? `, ${res.skipped.length} failed validation` : ''))
   })
 
@@ -153,7 +166,7 @@ export default function ClusterPanel({ config, bundleFiles = {}, onLoadConfig, c
       domains: cDomains.trim(), email: cEmail.trim(),
       dry_run: cDry, force: cForce, pem_path: cPem.trim() || undefined,
     })
-    setNotice(`cert-issue (${cDry ? 'dry-run' : 'GERÇEK'}) queued for ${cDomains} — sonuç bir sonraki heartbeat'te`)
+    setNotice(`cert-issue (${cDry ? 'dry-run' : 'live'}) queued for ${cDomains} — check the next heartbeat`)
   })
 
   const fetchConfig = (node: ClusterNode) => onLoadConfig?.(node)
@@ -165,68 +178,67 @@ export default function ClusterPanel({ config, bundleFiles = {}, onLoadConfig, c
 
       {overview && (
         <div className="cluster-overview">
-          <span className="stat"><b>{overview.total}</b> nodes</span>
-          <span className="stat on" data-count={overview.online}><b>{overview.online}</b> online</span>
-          <span className="stat off" data-count={overview.offline}><b>{overview.offline}</b> offline</span>
-          <span className="stat pend" data-count={overview.pending}><b>{overview.pending}</b> pending</span>
-          <span className="stat"><b>{overview.pending_deploys}</b> deploys in flight</span>
+          <span className="stat"><b>{overview.total}</b> {translate("nodes")}</span>
+          <span className="stat on" data-count={overview.online}><b>{overview.online}</b> {translate("online")}</span>
+          <span className="stat off" data-count={overview.offline}><b>{overview.offline}</b> {translate("offline")}</span>
+          <span className="stat pend" data-count={overview.pending}><b>{overview.pending}</b> {translate("pending")}</span>
+          <span className="stat"><b>{overview.pending_deploys}</b> {translate("deploys in flight")}</span>
           {overview.distinct_config_hashes > 1 &&
-            <span className="stat drift">⚠ config drift ({overview.distinct_config_hashes})</span>}
+            <span className="stat drift">{translate("⚠ config drift (")}{overview.distinct_config_hashes})</span>}
         </div>
       )}
 
+      <ClusterOperations nodes={nodes} content={config} files={bundleFiles} />
+      <AgentUpdates nodes={nodes} />
       <div className="enroll-card">
         <div className="card-head">
-          <h4>Add a node</h4>
-          <small>Register a HAProxy host. Provide SSH details to auto-install the agent over SSH.</small>
+          <h4>{translate("Add server")}</h4>
+          <small>{translate("Verify the SSH host key before installing the agent.")}</small>
         </div>
         <div className="field-grid">
-          <label className="fld"><span>Name</span>
-            <input placeholder="edge-1" value={name} onChange={(e) => setName(e.target.value)} /></label>
-          <label className="fld"><span>Address</span>
-            <input placeholder="192.168.1.10" value={address} onChange={(e) => setAddress(e.target.value)} /></label>
-          <label className="fld"><span>Labels</span>
-            <input placeholder="role=edge,env=prod" value={labels} onChange={(e) => setLabels(e.target.value)} /></label>
-        </div>
-        <div className="field-grid">
-          <label className="fld"><span>SSH host (optional)</span>
-            <input placeholder={address.trim() || 'Defaults to Address'} aria-describedby="ssh-host-hint" value={sshHost} onChange={(e) => setSshHost(e.target.value)} />
-            <small id="ssh-host-hint">Leave blank to use Address. Set only if SSH uses a different host.</small></label>
-          <label className="fld"><span>SSH user</span>
+          <label className="fld"><span>{translate("SSH host")}</span>
+            <input placeholder="192.168.1.10" value={sshHost} onChange={(e) => setSshHost(e.target.value)} /></label>
+          <label className="fld"><span>{translate("SSH username")}</span>
             <input placeholder="root" value={sshUser} onChange={(e) => setSshUser(e.target.value)} /></label>
-          <label className="fld"><span>SSH password</span>
-            <input type="password" placeholder="••••••" value={sshPass} onChange={(e) => setSshPass(e.target.value)} /></label>
-          <label className="fld"><span>Mode</span>
-            <select value={manageMode} onChange={(e) => setManageMode(e.target.value)}>
-              <option value="auto">auto-detect</option>
-              <option value="systemd">systemd</option>
-              <option value="docker">docker</option>
-            </select></label>
         </div>
+        <details className="enroll-advanced">
+          <summary>{translate("Advanced")}</summary>
+          <div className="field-grid">
+            <label className="fld"><span>{translate("Name")}</span>
+              <input placeholder={sshHost.trim() || 'edge-1'} value={name} onChange={(e) => setName(e.target.value)} /></label>
+            <label className="fld"><span>{translate("Address")}</span>
+              <input placeholder={sshHost.trim() || '192.168.1.10'} value={address} onChange={(e) => setAddress(e.target.value)} /></label>
+            <label className="fld"><span>{translate("Labels")}</span>
+              <input placeholder="role=edge,env=prod" value={labels} onChange={(e) => setLabels(e.target.value)} /></label>
+            <label className="fld"><span>{translate("SSH password (without a key)")}</span>
+              <input type="password" placeholder="••••••" value={sshPass} onChange={(e) => setSshPass(e.target.value)} /></label>
+            <label className="fld"><span>{translate("Mode")}</span>
+              <select value={manageMode} onChange={(e) => setManageMode(e.target.value)}>
+                <option value="auto">{translate("Auto detect")}</option>
+                <option value="systemd">systemd</option>
+                <option value="docker">docker</option>
+              </select></label>
+          </div>
+        </details>
         <div className="enroll-foot">
-          <label className="chk">
-            <input type="checkbox" checked={autoDeploy} onChange={(e) => setAutoDeploy(e.target.checked)} />
-            <span>Auto-install agent over SSH</span>
-          </label>
-          <button className="primary" onClick={enroll}>Enroll node</button>
+          <button className="primary" onClick={enroll}>{translate("Add server")}</button>
         </div>
       </div>
 
       <div className="deploy-bar">
-        <button className="primary" onClick={deploy} disabled={selected.size === 0 || !config.trim()}>
-          ⬆ Deploy editor config{selected.size > 0 ? ` → ${selected.size} node(s)` : ''}
+        <button className="primary" onClick={deploy} disabled={selected.size === 0 || !config.trim()}> {translate("⬆ Deploy editor config")}{selected.size > 0 ? ` → ${selected.size} node(s)` : ''}
         </button>
-        <small>Source: <strong>{sourceLabel}</strong>. Validates with <code>haproxy -c</code>, then pushes this working copy to the checked deployment targets.</small>
+        <small>{translate("Source:")} <strong>{sourceLabel}</strong>{translate(". Validates with")} <code>haproxy -c</code>{translate(", then pushes this working copy to the checked deployment targets.")}</small>
       </div>
 
       <div className="node-wrap">
         <table className="node-table">
           <thead>
-            <tr><th></th><th>Node</th><th>Status</th><th>Service</th><th>HAProxy</th><th>Config</th>
-              <th>Ver</th><th>Actions</th></tr>
+            <tr><th></th><th>{translate("Node")}</th><th>{translate("Status")}</th><th>{translate("Service")}</th><th>HAProxy</th><th>{translate("Config")}</th>
+              <th>{translate("Ver")}</th><th>{translate("Actions")}</th></tr>
           </thead>
           <tbody>
-            {nodes.length === 0 && <tr><td colSpan={8} className="empty">No nodes enrolled yet.</td></tr>}
+            {nodes.length === 0 && <tr><td colSpan={8} className="empty">{translate("No nodes enrolled yet.")}</td></tr>}
             {nodes.map((n) => (
               <Fragment key={n.id}>
               <tr>
@@ -242,19 +254,23 @@ export default function ClusterPanel({ config, bundleFiles = {}, onLoadConfig, c
                 <td><span className="badge" style={{ '--dot': SVC_COLOR[n.service_status] ?? '#64748b' } as CSSProperties}>{n.service_status}</span></td>
                 <td>{n.haproxy_version ?? '—'}</td>
                 <td><code>{n.config_hash ?? '—'}</code></td>
-                <td>{n.applied_version ?? '–'} / {n.pending_version ?? '–'}</td>
+                <td>{n.applied_version ?? '–'} / {n.pending_version ?? '–'}
+                  {n.latest_deployment && <div className={'hg-deploy '+n.latest_deployment.status}>
+                    v{n.latest_deployment.version} · {n.latest_deployment.status}
+                  </div>}
+                </td>
                 <td className="node-actions">
                   <span className="act-group">
-                    <button className="ico" onClick={() => act(n.id, 'restart')} title="Restart HAProxy">↻</button>
-                    <button className="ico stop" onClick={() => act(n.id, 'stop')} title="Stop HAProxy">■</button>
-                    <button className="ico start" onClick={() => act(n.id, 'start')} title="Start HAProxy">▶</button>
+                    <button className="ico" onClick={() => act(n.id, 'restart')} title={translate("Restart HAProxy")}>↻</button>
+                    <button className="ico stop" onClick={() => act(n.id, 'stop')} title={translate("Stop HAProxy")}>■</button>
+                    <button className="ico start" onClick={() => act(n.id, 'start')} title={translate("Start HAProxy")}>▶</button>
                   </span>
-                  <button className={`ico${certFor === n.id ? ' on' : ''}`} onClick={() => openCerts(n)} title="Sertifikalar (süre + Let's Encrypt)">TLS</button>
-                  <button className="ico fetch" disabled={n.status !== 'online'} onClick={() => fetchConfig(n)} title="Select this server and fetch its config into the workspace">Config</button>
+                  <button className={`ico${certFor === n.id ? ' on' : ''}`} onClick={() => openCerts(n)} title={translate("Manage certificates")}>TLS</button>
+                  <button className="ico fetch" disabled={n.status !== 'online'} onClick={() => fetchConfig(n)} title={translate("Select this server and fetch its config into the workspace")}>{translate("Config")}</button>
                   {import.meta.env.DEV && tokens[n.id] &&
-                    <button className="ico" onClick={() => checkIn(n.id)} title="DEV ONLY: simulate an agent heartbeat with fake version info">sim</button>}
-                  <button className="ico" onClick={() => guard(() => clusterRollback(n.id).then(() => undefined))} title="Roll back to the previous config">↶</button>
-                  <button className="ico danger" onClick={() => guard(() => clusterRemove(n.id))} title="Remove node">✕</button>
+                    <button className="ico" onClick={() => checkIn(n.id)} title={translate("DEV ONLY: simulate an agent heartbeat with fake version info")}>{translate("sim")}</button>}
+                  <button className="ico" onClick={() => guard(() => clusterRollback(n.id).then(() => undefined))} title={translate("Roll back to the previous config")}>↶</button>
+                  <button className="ico danger" onClick={() => guard(() => clusterRemove(n.id))} title={translate("Remove node")}>✕</button>
                 </td>
               </tr>
               {certFor === n.id && (
@@ -293,18 +309,18 @@ function CertView(p: CertViewProps) {
 
   return (
     <div className="cert-view">
-      <h4>{p.node.name} — sertifikalar</h4>
+      <h4>{p.node.name} {translate("— certificates")}</h4>
       {issueResult && (
         <p className={issueResult.ok ? 'notice' : 'error'}>
           cert-issue {issueResult.ok ? '✓' : '✗'}: {String(issueResult.output ?? issueResult.error ?? '')}
         </p>
       )}
-      {failed && <p className="error">cert-list başarısız: {String(r!.error ?? '')}</p>}
-      {!certs && !failed && <p className="empty">Sertifika listesi bekleniyor — agent'ın bir sonraki heartbeat'inde gelir (~10 sn). Agent ≥ 2.4.0 olmalı.</p>}
+      {failed && <p className="error">{translate("cert-list failed:")} {String(r!.error ?? '')}</p>}
+      {!certs && !failed && <p className="empty">{translate("Waiting for the next heartbeat. Requires agent 2.4.0 or later.")}</p>}
 
       {certs && certs.length > 0 && (
         <table className="cert-table">
-          <thead><tr><th>Domain</th><th>SAN</th><th>Veren (issuer)</th><th>Bitiş</th><th>Kalan</th><th>Dosya</th></tr></thead>
+          <thead><tr><th>{translate("Domain")}</th><th>SAN</th><th>{translate("Issuer")}</th><th>{translate("Expires")}</th><th>{translate("Remaining")}</th><th>{translate("File")}</th></tr></thead>
           <tbody>
             {certs.map((c) => (
               <tr key={c.path}>
@@ -320,41 +336,35 @@ function CertView(p: CertViewProps) {
           </tbody>
         </table>
       )}
-      {certs && certs.length === 0 && <p className="empty">Bu node'da sertifika bulunamadı.</p>}
+      {certs && certs.length === 0 && <p className="empty">{translate("No certificates found.")}</p>}
 
       <div className="cert-issue-form">
-        <h5>Let's Encrypt ile sertifika al / yenile</h5>
+        <h5>{translate("Issue or renew with Let's Encrypt")}</h5>
         <div className="field-grid">
-          <label className="fld"><span>Domain</span>
+          <label className="fld"><span>{translate("Domain")}</span>
             <input placeholder="demo.example.com"
               value={p.domains} onChange={(e) => p.setDomains(e.target.value)} /></label>
-          <label className="fld"><span>E-posta</span>
+          <label className="fld"><span>{translate("Email")}</span>
             <input placeholder="ops@example.com" value={p.email}
               onChange={(e) => p.setEmail(e.target.value)} /></label>
-          <label className="fld"><span>Hedef .pem (ops.)</span>
+          <label className="fld"><span>{translate("PEM destination (optional)")}</span>
             <input placeholder="/etc/ssl/demo.example.com.pem" value={p.pem}
               onChange={(e) => p.setPem(e.target.value)} /></label>
         </div>
         <div className="cert-issue-foot">
           <label className="chk">
             <input type="checkbox" checked={p.dry} onChange={(e) => p.setDry(e.target.checked)} />
-            <span>Önce test et (dry-run) — sertifika almadan ACME akışını dener</span>
+            <span>{translate("Test ACME without issuing a certificate")}</span>
           </label>
           <label className="chk">
             <input type="checkbox" checked={p.force} onChange={(e) => p.setForce(e.target.checked)} />
-            <span>Zorla yenile (süresi dolmamış olsa da)</span>
+            <span>{translate("Force renewal before expiry")}</span>
           </label>
           <button className={p.dry ? '' : 'primary'} onClick={p.onIssue}>
-            {p.dry ? 'Dry-run dene' : 'Sertifikayı al (gerçek)'}
+            {p.dry ? translate("Run test") : translate("Issue certificate")}
           </button>
         </div>
-        <small className="cert-hint">
-          Her sertifika ayrı bir <code>.pem</code> ise <strong>tek seferde tek domain</strong> gir
-          (birden çok domain = tek SAN sertifikası). Boş bırakırsan <code>.pem</code> hedefi
-          <code>CERT_DIR/&lt;domain&gt;.pem</code> olur — 121 gibi <code>/etc/ssl</code> kullanan
-          kurulumlarda hedef yolu elle ver. certbot node'da kurulu ve challenge yönlendirmesi
-          ayarlı olmalı. Başarılıysa agent fullchain+key'i .pem'e yazıp HAProxy'yi reload eder.
-        </small>
+        <small className="cert-hint"> {translate("Enter one domain per separate PEM file. Multiple domains share one SAN certificate. Default destination:")} <code>CERT_DIR/&lt;domain&gt;.pem</code>{translate(". Install Certbot and configure challenge routing first. On success the agent saves the chain and key and reloads HAProxy.")} </small>
       </div>
     </div>
   )
